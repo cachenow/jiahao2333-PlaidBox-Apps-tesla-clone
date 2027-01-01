@@ -157,7 +157,7 @@ window.MoonPlayer=class {
   $('#nowPlaying').textContent=this.title+'  ·  '+ML.summary(this.settings);
   $('#waiting').hidden=false;$('#stats').hidden=true;$('#drop').hidden=true;$('#toast').hidden=true;
   $('#textInput').value='';this.ribbon(false);
-  if(!this.muted)this.initAudio(!!this.nativeRequest?.nativeAudio);else this.silence();
+  if(!this.muted)this.initAudio();else this.silence();
   this.renderTools();
   const click=(sel,fn)=>this.on($(sel),'click',fn);
   click('#cancelStream',this.stop);
@@ -171,7 +171,7 @@ window.MoonPlayer=class {
   });
   click('#toolAudio',()=>{
    this.muted=!this.muted;this.syncSurface();
-   if(!this.muted&&this.native?.audio!==2)this.initAudio(!!this.nativeRequest?.nativeAudio&&!(this.native?.audio>=3));
+   if(!this.muted)this.initAudio();
    else this.silence();
    this.renderTools();
    this.toast(this.muted?ML.t('已静音'):this.settings.volume===0?ML.t('播放音量为零，请在设置中调整'):ML.t('播放音量 ')+this.settings.volume+'%');
@@ -216,18 +216,24 @@ window.MoonPlayer=class {
  }
  beginNative(){
   const prefs=this.nativeRequest;
-  if(this.nativeTimer||!prefs||!(prefs.nativeVideo||prefs.nativeAudio||prefs.nativePad))return;
+  if(this.nativeTimer||!prefs||!(prefs.nativeVideo||prefs.nativePad))return;
   this.nativeReady=true;
-  // Keep visibility, audio and input separate. The heartbeat contains
-  // layout only. It never carries media, native buttons or device ids.
+  // This starts after L, when the session accepts local UI updates.
+  if(prefs.nativeVideo&&window.MoonLayer&&window.MoonPaint)this.tileCache=new window.MoonLayer.Tiles();
   this.syncSurface();
   this.nativeTimer=setInterval(()=>this.syncSurface(),350);
   const sync=()=>this.syncSurface();
   this.on(window,'resize',sync);this.on(window,'focus',sync);this.on(window,'blur',sync);
   this.on(document,'visibilitychange',sync);
   if(window.MutationObserver){
-   const observer=this.layoutObserver=new MutationObserver(sync);
-   observer.observe(document.querySelector('#player'),{attributes:true,subtree:true,attributeFilter:['class','hidden']});
+   const schedule=()=>{
+    if(this.paintFrame||this.disposed)return;
+    this.paintFrame=requestAnimationFrame(()=>{this.paintFrame=null;sync()});
+   };
+   const observer=this.layoutObserver=new MutationObserver(schedule);
+   const root=document.querySelector('#player');
+   observer.observe(root,{attributes:true,subtree:true,childList:true,attributeFilter:['class','hidden','style','aria-expanded','disabled']});
+   for(const type of ['input','scroll','focusin','focusout'])this.on(root,type,schedule,true);
    observer.observe(document.querySelector('#sheet'),{attributes:true,attributeFilter:['open']});
    observer.observe(document.querySelector('#toast'),{attributes:true,attributeFilter:['hidden']});
   }
@@ -243,14 +249,17 @@ window.MoonPlayer=class {
   const game=visible&&this.live&&this.controls.focused&&!keys&&!modal&&!this.controls.pad&&!this.isRibbon();
   const flags=visible?1+(game?2:0)+(!this.muted?4:0)+(modal?8:0):0;
   const boxes=[];
-  if(visible&&!modal&&this.nativeRequest.nativeVideo){
+  const useGL=this.tileCache&&this.native?.video>=1&&this.native.video<=3;
+  if(!useGL&&visible&&!modal&&this.nativeRequest.nativeVideo){
    for(const el of document.querySelectorAll('#windowGlyph,#handle,#ribbon,#quickKeys,#mouseKeys,#stats,#toast,#gameControls .stick,#gameControls .dpad,#gameControls .face,#gameControls .mid,#gameControls .shoulders>div')){
     if(el.hidden)continue;
+    if((el.id==='windowGlyph'||el.id==='handle')&&find('#player').classList.contains('tools-idle'))continue;
     const r=el.getBoundingClientRect();
-    if(r.width>0&&r.height>0)boxes.push(r);
+    if(r.width>0&&r.height>0&&getComputedStyle(el).visibility!=='hidden')boxes.push(r);
    }
   }
-  const packet=ML.layoutPacket(flags,this.fit,this.settings.volume,innerWidth,innerHeight,boxes);
+  let packet=ML.layoutPacket(flags,this.fit,this.settings.volume,innerWidth,innerHeight,boxes);
+  if(useGL)packet=this.tileCache.build(packet,this.send,innerWidth,innerHeight);
   const sig=packet.join(','),time=performance.now();
   if(this.lastLayout===sig&&time-this.sentLayout<235)return;
   this.lastLayout=sig;this.sentLayout=time;this.send(packet);
@@ -267,16 +276,12 @@ window.MoonPlayer=class {
    this.skips+=Math.max(0,n.skipped-(old?.skipped||0))+(!old?.shown?old?.skipped||0:0);
    this.rendered(delta);
   }
-  if(n.pcm)this.recvAudio=Math.max(this.recvAudio,1);
-  if(n.audio===2&&old?.audio!==2){
-   this.silence();this.audioStatus=null;
-  }else if(n.audio>=3&&!(old?.audio>=3)&&!this.muted)this.initAudio();
   if(!!old?.pad!==!!n.pad){
    this.controls.last.clear();this.controls.activeMask=0;this.schedulePads();
    if(!n.pad)this.controls.gamepad();
    this.padMs=this.padMean=this.padMax=null;
   }
-  if(n.video!==old?.video||n.audio!==old?.audio||n.devices!==old?.devices||n.pad!==old?.pad)this.updateStats();
+  if(n.video!==old?.video||n.devices!==old?.devices||n.pad!==old?.pad)this.updateStats();
  }
  displayLabels(){
   const native=ML.nativeLabels(this.native);
@@ -297,7 +302,10 @@ window.MoonPlayer=class {
    padMs:this.padMean,padMax:this.padMax,queueMs:this.queueMs,obsolete:this.obsolete||0,
    rate:(this.frames-this.begin.frames)/duration,recv:(this.rx-this.begin.rx)/duration,frames:this.frames,skips:this.skips+(this.network?.omitted||0),
    mbps:(this.bytes-this.begin.bytes)*8e-6/duration,gaps:this.network?.gaps,restored:this.network?.recovered,
-   processing:this.decodeCount?this.totalDecodeMs/this.decodeCount:null,audio:this.recvAudio,audioStatus:this.audioStatus};
+   processing:this.decodeCount?this.totalDecodeMs/this.decodeCount:null,
+   // A muted browser discards PCM, but the host may still be sending packets.
+   audio:this.recvAudio||this.network?.audioPackets||0,audioStatus:this.audioStatus,
+   audioPath:this.context?(this.worklet?'Web Audio · AudioWorklet':'Web Audio'):null};
  }
  tick(){
   if(this.disposed||!this.live||!this.begin)return;
@@ -310,7 +318,7 @@ window.MoonPlayer=class {
   if(dt<.48)return;
   const speed=(this.bytes-prev.bytes)*8/dt/1e6,rate=(this.frames-prev.frames)/dt,recv=(this.rx-prev.rx)/dt;
   if(this.live&&now-Math.max(this.lastFrame,this.lastSurfaceWake||0)>8100&&!(this.native?.video&&document.querySelector('#sheet').open)){this.failure(ML.t('超过 8 秒没有收到可用画面，请检查主机和网络。'));return}
-  if(this.live&&this.native?.audio!==2&&!this.audioStandby&&!this.muted&&this.context?.state==='suspended'&&!this.notified&&
+  if(this.live&&!this.muted&&this.context?.state==='suspended'&&!this.notified&&
      (!this.audioResume||now>=this.audioResume.until)){
    this.notified=true;this.muted=true;this.silence();this.renderTools();this.toast(ML.t('音频尚未启用，轻触声音按钮重试'));
   }
@@ -332,8 +340,7 @@ window.MoonPlayer=class {
    audio+=' · '+(q.direct?ML.t('独立'):ML.t('标准'))+ML.t(' 队列 ')+Math.round(q.queued/48)+ML.t(' ms · 欠载 ')+q.gaps;
   }
   const n=this.native;
-  if(n?.audio===2&&!this.muted)audio=!n.pcm?'PipeWire · '+ML.t('等待主机音频'):ML.t('PipeWire · 排队 {0} ms · 欠载 {1}',format(n.queued/48),n.gaps);
-  else if(n?.audio>=3&&!this.muted)audio='Web Audio · '+ML.t('音频已回退');
+  if(!this.muted)audio='Web Audio · '+audio;
   const state=this.audioStatus;
   let outage='';
   if(state&&!this.muted&&state.gaps>0&&state.lastGap>=0&&state.frames>=state.lastGap){
@@ -357,7 +364,7 @@ window.MoonPlayer=class {
    this.lossWindow?ML.t('最近缺帧 ')+this.lossWindow.missed+'  ·  '+format(this.lossWindow.percent)+'%':'',
    ML.t('累计缺帧 ')+(m?.gaps??'–')+ML.t('   FEC 恢复包 ')+(m?.recovered??'–'),
    ML.t('音频 ')+audio,
-   this.audioStatus?ML.t('丢弃 {0} 采样帧 · 浏览器缓冲 {1} ms',this.audioStatus.skipped,Math.round(1000*(this.context?.baseLatency||0))):'',
+   this.audioStatus&&!this.muted?ML.t('丢弃 {0} 采样帧 · 浏览器缓冲 {1} ms',this.audioStatus.skipped,Math.round(1000*(this.context?.baseLatency||0))):'',
    this.audioStatus&&!this.muted&&Number.isFinite(this.audioStatus.ppm)?ML.t('音频速率校正 ')+(this.audioStatus.ppm/10000).toFixed(2)+'%':'',outage
   ].filter(Boolean).join('\n');
   out.hidden=false;
@@ -386,6 +393,7 @@ window.MoonPlayer=class {
   document.querySelector('#handle').setAttribute('aria-expanded',String(open));
   clearTimeout(this.fade);
   if(open)this.fade=setTimeout(()=>this.ribbon(false),6000);
+  this.wakeTools?.();
   this.syncSurface();
  }
  toast(text){
@@ -395,6 +403,7 @@ window.MoonPlayer=class {
  }
  silence(){
   this.audioResume=null;
+  if(this.gain)this.gain.gain.value=0;
   this.transport?.route?.(null,true);
   this.worklet?.port.postMessage('clear');this.routed=false;
   if(this.context)this.context.suspend().catch(()=>{});
@@ -405,7 +414,7 @@ window.MoonPlayer=class {
   }
  }
  routeAudio(){
-  if(this.audioStandby||this.native?.audio===2||this.routed||!this.worklet||this.disposed||this.muted||!this.transport?.route||typeof MessageChannel!=='function')return;
+  if(this.routed||!this.worklet||this.disposed||this.muted||!this.transport?.route||typeof MessageChannel!=='function')return;
   const pair=new MessageChannel();
   try{
    this.worklet.port.postMessage({source:pair.port1},[pair.port1]);
@@ -414,30 +423,38 @@ window.MoonPlayer=class {
   pair.port1.close();pair.port2.close();
   this.worklet.port.postMessage('clear');
  }
- initAudio(standby=false){
-  // Open during the user's gesture. Keep this fallback silent while
-  // PipeWire starts and do not let a Web Audio error mute native playback.
-  this.audioStandby=standby;
+ initAudio(){
+  // Resume directly inside the launch or unmute gesture. Opus decoding
+  // remains in the core, while only Web Audio owns the playback queue.
   try{
    if(!this.context){
     const ctx=this.context=new AudioContext({sampleRate:48000,latencyHint:this.settings.lowLatency ? .010 : .016});
-    this.gain=ctx.createGain();this.gain.gain.value=standby?0:this.settings.volume/100;this.gain.connect(ctx.destination);
+    this.gain=ctx.createGain();this.gain.connect(ctx.destination);
     if(ctx.audioWorklet&&ctx.sampleRate===48000){
      ctx.audioWorklet.addModule('./audio.js').then(()=>{
       if(this.disposed)return;
-      this.worklet=new AudioWorkletNode(ctx,'moon-sink',{numberOfInputs:0,numberOfOutputs:1,outputChannelCount:[2],processorOptions:{lowLatency:!!this.settings.lowLatency}});
-      this.worklet.port.onmessage=({data})=>{
-        if(this.disposed||this.muted||this.audioStandby||this.native?.audio===2)return;
+      const sink=new AudioWorkletNode(ctx,'moon-sink',{numberOfInputs:0,numberOfOutputs:1,outputChannelCount:[2],processorOptions:{lowLatency:!!this.settings.lowLatency}});
+      sink.port.onmessage=({data})=>{
+        if(this.disposed||this.muted||this.worklet!==sink)return;
         this.audioStatus=data;
         this.recvAudio=Math.max(this.recvAudio,data.packets);
        };
-       this.worklet.connect(this.gain);
-       this.routeAudio();
+      // A processor error permanently silences its node. Resume normal
+      // Web Audio scheduling without touching the stream or device volume.
+      sink.onprocessorerror=()=>{
+       if(this.disposed||this.worklet!==sink)return;
+       this.transport?.route?.(null,this.muted);
+       sink.port.close();sink.disconnect();
+       this.worklet=null;this.routed=false;this.nextAudio=0;this.audioStatus=null;
+      };
+      sink.connect(this.gain);
+      this.worklet=sink;
+      this.routeAudio();
      }).catch(()=>{ /* use bounded WebAudio scheduling */ });
     }
    }
-   if(this.gain)this.gain.gain.value=standby?0:this.settings.volume/100;
-   if(!this.routed)this.transport?.route?.(null,standby);
+   if(this.gain)this.gain.gain.value=this.settings.volume/100;
+   if(!this.routed)this.transport?.route?.(null,false);
    this.routeAudio();
    // A resume is asynchronous. A concurrent statistics tick must not
    // mistake the previous suspended state for a rejected user action.
@@ -446,19 +463,18 @@ window.MoonPlayer=class {
    this.context.resume().then(()=>{
     if(this.audioResume===pending&&this.context.state==='running')this.audioResume=null;
    },()=>{
-    if(this.audioResume!==pending||this.disposed||this.muted||this.audioStandby)return;
+    if(this.audioResume!==pending||this.disposed||this.muted)return;
     this.muted=true;this.silence();this.syncSurface();this.renderTools();this.toast(ML.t('点击声音按钮以启用音频'));
    });
   }catch{
-   if(standby)return;
-   this.muted=true;this.syncSurface();this.toast(ML.t('本机音频不可用，已切换到静音'));
+   this.muted=true;this.silence();this.syncSurface();this.toast(ML.t('本机音频不可用，已切换到静音'));
   }
  }
  audio(ab){
   this.recvAudio++;
-  if(this.audioStandby||this.native?.audio===2||this.muted||!this.context||this.context.state!=='running'||ab.byteLength%4!==1)return;
+  if(this.muted||this.routed||!this.context||this.context.state!=='running'||ab.byteLength%4!==1)return;
   const samples=ab.slice(1);
-  if(this.worklet){if(!this.routed)this.worklet.port.postMessage(samples,[samples]);return}
+  if(this.worklet){this.worklet.port.postMessage(samples,[samples]);return}
   const ctx=this.context,now=ctx.currentTime;
   if(this.nextAudio>now+(this.settings.lowLatency ? .095 : .15))return;
   const p=new Int16Array(samples),n=p.length/2;
@@ -691,13 +707,18 @@ window.MoonPlayer=class {
     document.querySelector('#waiting').hidden=true;
     document.querySelector('#drop').hidden=false;
     this.screen.focus({preventScroll:true});this.renderTools();
-    this.updateStats();this.first?.();this.ribbon(false);this.syncSurface();
+    this.updateStats();this.first?.();
+    if(window.MoonLayer)window.MoonLayer.idleTools(this);
+    this.ribbon(false);this.syncSurface();
    }
  }
  dispose(){
   if(this.disposed)return;
   this.controls.releaseAll();this.live=false;this.disposed=true;
   clearInterval(this.nativeTimer);this.layoutObserver?.disconnect();this.nativeReady=false;
+  this.tileCache=null;clearTimeout(this.idleTimer);
+  if(this.paintFrame)cancelAnimationFrame(this.paintFrame);
+  if(this.wakeTools)document.querySelector('#player').classList.remove('tools-idle');
   this.abort.abort();this.pendingFrame=null;
   this.presentation?.stop();this.presentation=null;
   clearTimeout(this.fade);clearTimeout(this.hideToast);clearTimeout(this.watchdog);clearInterval(this.rateTimer);clearInterval(this.padTimer);

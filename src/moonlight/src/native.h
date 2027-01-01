@@ -19,11 +19,17 @@ enum { NVIDEO_AUTO=1, NVIDEO_ON=2, NSOUND=4, NPAD=8, NSWAP=16 };
 enum { UI_VISIBLE=1, UI_INPUT=2, UI_AUDIBLE=4, UI_HIDE=8 };
 enum { MAX_HOLES=24, MAX_PADS=4, LEASE_MS=1450 };
 struct rect { uint16_t x, y, w, h; }; // Relative to Chromium, 0..65535
+struct tile_ref { uint16_t rev; uint8_t slot; };
 struct layout {
     uint8_t flags, fit, volume, count;
     struct rect holes[MAX_HOLES];
+    struct tile_ref refs[MAX_HOLES]; // rev=0 keeps a real DOM cutout
     uint64_t at;
 };
+struct tile_image { uint16_t w,h,rev; uint8_t *pixels; };
+bool tiles_receive(const uint8_t *p,size_t n);
+struct tile_image tiles_take(unsigned slot,unsigned rev);
+void tiles_clear(void);
 
 enum audio_path { AUDIO_BROWSER, AUDIO_STARTING, AUDIO_PIPEWIRE, AUDIO_NO_LIB,
                   AUDIO_NO_SINK, AUDIO_STALLED };

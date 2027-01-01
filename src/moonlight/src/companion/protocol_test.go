@@ -106,6 +106,64 @@ func TestStrictInputBounds(t *testing.T) {
 		}
 	}
 }
+
+func TestOverlayReaderBoundaries(t *testing.T) {
+	// Exercise real WebSocket framing, including a max-size tile fragment.
+	// The test consumer stands in for the private pipe to the local worker.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	input := make(chan []byte, 4)
+	work := make(chan command, 1)
+	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		up := websocket.Upgrader{CheckOrigin: sameOrigin}
+		ws, err := up.Upgrade(w, r, nil)
+		if err != nil {
+			t.Error(err)
+			cancel()
+			return
+		}
+		defer ws.Close()
+		s := &session{ws: ws, input: input, work: work}
+		s.allowed.Store(true)
+		s.singlePad.Store(true)
+		s.reader(ctx, cancel)
+	}))
+	defer h.Close()
+	ws := dialUI(t, h)
+	defer ws.Close()
+	tile := tileTestChunk(16384, 16384, 0)
+	layer := []byte{15, 1, 0, 50, 1, 0, 0, 0, 0, 0, 1, 0, 1, 23, 255, 255}
+	button := []byte{2, 1, 0}
+	tooLong := append([]byte{8}, bytes.Repeat([]byte{'x'}, 513)...)
+	for _, b := range [][]byte{tooLong, tile, tileTestChunk(1, 1, 1), layer, button} {
+		if err := ws.WriteMessage(websocket.BinaryMessage, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, want := range [][]byte{tile, layer, button} {
+		select {
+		case got := <-input:
+			if !bytes.Equal(got, want) {
+				t.Fatalf("expected %d (%d), got %d (%d)", want[0], len(want), got[0], len(got))
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("worker did not get valid input")
+		}
+	}
+	// Valid JSON just above the text cap must never reach the work queue.
+	msg := []byte("{\"op\":\"hosts\"}")
+	msg = append(msg, bytes.Repeat([]byte{' '}, 2049-len(msg))...)
+	if err := ws.WriteMessage(websocket.TextMessage, msg); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-ctx.Done():
+	case <-work:
+		t.Fatal("accepted oversized text command")
+	case <-time.After(3 * time.Second):
+		t.Fatal("reader did not stop")
+	}
+}
 func TestDiscoveryAcceptsOnlyTheAnnouncingPeer(t *testing.T) {
 	w := wireless{netip.MustParseAddr("192.168.9.5"), netip.MustParsePrefix("192.168.9.0/24")}
 	src := netip.MustParseAddrPort("192.168.9.8:5353")

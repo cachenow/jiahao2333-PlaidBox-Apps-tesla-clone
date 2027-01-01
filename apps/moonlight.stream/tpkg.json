@@ -9,7 +9,7 @@
   "surfaces": [
     "dock"
   ],
-  "version": "2.5.1",
+  "version": "2.5.2",
   "glyph": "ML",
   "color": "linear-gradient(135deg,#284dba,#102158)",
   "permission_level": "L4",
@@ -25,7 +25,7 @@
     "allowed_domains": [],
     "cgroup_memory_mb": 512
   },
-  "changelog": "左上角新增放大和缩小按钮。沿用原有顶栏，串流时按钮悬浮在画面上，不占用额外高度。",
+  "changelog": "改用 Web Audio 自适应缓冲，减少网络抖动引起的断音。原生 EGL 画面支持半透明工具栏和触屏按键，闲置时自动收起顶部按钮。根据 2.5.1 实车反馈，原车 4G 经 Tailscale 点对点直连时推荐从 1080p、30 FPS、视频码率约 10 Mbps 起步。",
   "compatibility": {
     "platforms": [
       "infoz"

@@ -1,7 +1,7 @@
 {
   "moonlight.stream": {
     "title": "Moonlight",
-    "url": "http://127.0.0.1:49508/?v=2.5.1",
+    "url": "http://127.0.0.1:49508/?v=2.5.2",
     "platforms": [
       "infoz"
     ],

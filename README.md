@@ -45,7 +45,7 @@
 
 ### 可选社区应用
 
-[Moonlight 2.5.1](src/moonlight/README.md)（`moonlight.stream`，L4，Dock）可在驻车时串流自己的 Sunshine 主机。面向 INFOZ 横屏，支持中英文、原生视频显示以及浏览器解码。默认打包列表保持不变。
+[Moonlight 2.5.2](src/moonlight/README.md)（`moonlight.stream`，L4，Dock）可在驻车时串流自己的 Sunshine 主机。面向 INFOZ 横屏，支持中英文、原生视频显示以及浏览器解码。默认打包列表保持不变。
 
 ---
 

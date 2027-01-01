@@ -161,8 +161,7 @@ function config(p,tab,caps){
    segment(p,'fit',ML.t('画面比例'),[['contain',ML.t('适应')],['cover',ML.t('铺满')],['fill',ML.t('拉伸')]])+
    toggle(p,'stats',ML.t('显示性能统计'),ML.t('串流时也可以在工具栏中切换。'));
  }else if(tab==='audio'){
-  markup=toggle(p,'audio',ML.t('在车机上播放声音'),ML.t('立体声 · 48 kHz · Opus'))+
-   toggle(p,'nativeAudio',ML.t('原生音频'),ML.t('优先使用车机 PipeWire 应用声道。连接失败时改用浏览器播放。'))+
+  markup=toggle(p,'audio',ML.t('在车机上播放声音'),'Web Audio · '+ML.t('立体声 · 48 kHz · Opus'))+
    slider(p,'volume',ML.t('播放音量'),'%',0,100)+toggle(p,'keepAudio',ML.t('保留电脑上的声音'),ML.t('关闭后，Sunshine 可能将电脑声音切换到串流设备。'))+
    `<p class="tip">${ML.t('播放音量只影响 Moonlight。电脑上的音量由主机管理。')}</p>`;
  }else if(tab==='input'){
@@ -191,8 +190,7 @@ function config(p,tab,caps){
    row('H.264',support(caps.h264))+row('HEVC',support(caps.hevc))+row('AV1',support(caps.av1))+
    row(ML.t('兼容解码'),window.createImageBitmap||caps.planar?ML.t('启动时检查系统解码库'):ML.t('不可用'))+
    row(ML.t('原生视频'),ML.t('串流时检测 VA-API 和显示能力'))+
-   row(ML.t('音频首选'),p.nativeAudio?'PipeWire · '+ML.t('启动时检查'):'Web Audio')+
-   row(ML.t('浏览器音频'),window.AudioWorkletNode?'Web Audio · AudioWorklet':'Web Audio')+
+   row(ML.t('音频输出'),window.AudioWorkletNode?'Web Audio · AudioWorklet':'Web Audio')+
    (caps.planar?toggle(p,'planar',ML.t('原始画面传输'),ML.t('兼容解码时直接显示原始色彩数据，减少一次压缩。关闭后改用 JPEG，最高 1080p 30 FPS。')):row(ML.t('原始画面传输'),caps.planar===false?ML.t('不可用'):ML.t('检测中')))+
    (window.MediaStreamTrackGenerator&&window.HTMLVideoElement?.prototype?.requestVideoFrameCallback?
     toggle(p,'compositor',ML.t('优先使用视频合成'),ML.t('兼容解码或关闭低延迟模式时生效。关闭此项改用画布。')):

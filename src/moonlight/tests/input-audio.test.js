@@ -329,3 +329,22 @@ test('48 kHz short buffer tolerates 5 ms packets grouped into 20 ms bursts for a
  assert.equal(s.starts,1);assert.equal(s.gaps,0);assert.equal(s.skipped,0);
  assert.equal(s.target,2304);assert.ok(s.size<=s.target+960);
 });
+test('Web Audio low latency handles 40 ms delivery pauses every half second, adapting after larger stalls',()=>{
+ // The same 5 ms packets arrive in order, in bursts. No network or device.
+ for(const [stall,expected] of [[40,0],[50,1]]){
+  const {s,play}=sink(true);
+  const packet=new Int16Array(480).fill(8000);
+  let next=0;
+  for(let t=0;t<12*48000;t+=128){
+   while(next<=t){
+    const phase=next%24000;
+    if(next>=48000&&phase<stall*48&&next-phase+stall*48>t)break;
+    s.enqueue(packet.buffer);next+=240;
+   }
+   play();
+  }
+  assert.equal(s.gaps,expected);
+  assert.equal(s.skipped,0);
+  assert.equal(s.target,expected?3456:2304);
+ }
+});

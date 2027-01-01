@@ -6,11 +6,23 @@ const ML=require('../../../apps/moonlight.stream/http/model.js');
 test('2.4 preferences retain their meaning, with single-player and media preferences independent',()=>{
  const p=ML.normalize({language:'en',padSource:'auto',volume:31,decoder:'browser'});
  assert.equal(p.volume,31);
- assert.deepEqual(ML.nativeOptions(p),{nativeVideo:0,nativeAudio:true,nativePad:true,padDeadzone:13,padSwap:false});
+ assert.deepEqual(ML.nativeOptions(p),{nativeVideo:0,nativeAudio:false,nativePad:true,padDeadzone:13,padSwap:false});
  for(const pad of [{padMode:'multi'},{gamepad:false},{nativePad:false},{padSource:'2'}]){
   assert.equal(ML.nativeOptions({...p,...pad}).nativePad,false);
  }
  assert.equal(ML.nativeOptions({...p,nativeAudio:false}).nativeAudio,false);
+});
+test('legacy audio requests migrate to Web Audio without changing the renderer, pad, mute or volume',()=>{
+ assert.equal(ML.defaults.nativeAudio,false);
+ for(const old of [true,false,undefined,'true',1]){
+  const legacy={nativeAudio:old,decoder:'native',codec:'hevc',lowLatency:false,volume:41,keepAudio:false,audio:false};
+  const p=ML.selectMode(legacy,{hevc:true,planar:true},{hevc:true});
+  assert.equal(p.nativeAudio,false);
+  assert.equal(p.lowLatency,false);assert.equal(p.audio,false);assert.equal(p.keepAudio,false);
+  assert.equal(p.volume,41);
+  assert.deepEqual(ML.nativeOptions(p),{nativeVideo:2,nativeAudio:false,nativePad:true,padDeadzone:13,padSwap:false});
+  assert.equal(ML.nativeOptions(legacy).nativeAudio,false);
+ }
 });
 test('only supported codecs request a native video path and fallback geometry remains usable',()=>{
  const choose=(x,caps={h264:true,hevc:true,av1:true,planar:true})=>ML.selectMode(x,caps,{hevc:true,av1:true});

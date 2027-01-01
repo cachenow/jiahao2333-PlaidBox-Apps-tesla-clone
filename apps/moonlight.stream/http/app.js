@@ -483,9 +483,6 @@ function sessionReport(){
   (n?.video?row(ML.t('本机提交 P95'),f(n.p95/1000)+' ms')+row(ML.t('VA-API 硬解帧数'),n.hwFrames):'')+
   (n?.reason?row(ML.t('视频路径说明'),ML.nativeReason(n)):'')+
   (n?.evCount?row(ML.t('手柄 evdev 均值 / 峰值'),(n.evMean/1000).toFixed(2)+' / '+(n.evPeak/1000).toFixed(2)+' ms'):'')+
-  (n?.audio===2?row(ML.t('音频输出 / 周期'),'PipeWire · '+f(n.quantum/48)+' ms')+
-     row(ML.t('音频欠载 / 略过采样帧'),n.gaps+' / '+n.dropped):'')+
-  (n?.audio>=3?row(ML.t('音频已回退'),'Web Audio'):'')+
   (r.network?.rtt>=0?row(ML.t('最近网络往返'),r.network.rtt+' ms ± '+r.network.jitter+' ms'):'')+
   (r.padMs!=null?row(ML.t('手柄本机往返 / 峰值'),f(r.padMs)+' / '+f(r.padMax)+' ms'):'')+
   (r.queueMs!=null?row(ML.t('界面排队 / 略过旧帧'),f(r.queueMs)+' ms / '+ML.t('{0} 帧',r.obsolete)):'')+
@@ -493,7 +490,9 @@ function sessionReport(){
   row(ML.t('绘制总数 / 本地跳帧'),ML.t('{0} 帧 / {1} 帧',r.frames,r.skips))+
   row(ML.t('缺帧 / FEC 恢复包'),(r.gaps??'–')+' / '+(r.restored??'–'))+
   row(ML.t('主机音频'),r.audio?ML.t('收到立体声音频'):ML.t('未收到音频'))+
+  (r.audioPath?row(ML.t('音频输出'),r.audioPath):'')+
   (r.audioStatus?row(ML.t('音频接收 / 缓冲欠载'),(r.audioStatus.direct?ML.t('独立线程'):ML.t('标准模式'))+' / '+ML.t('{0} 次',r.audioStatus.gaps)):'')+
+  (r.audioStatus?row(ML.t('音频缺口 / 略过采样帧'),f(r.audioStatus.missing/48)+' ms / '+r.audioStatus.skipped):'')+
   (n?.video||n?.evCount?'<p class="tip">'+ML.t('原生提交从收到压缩帧计至提交画面。P95 统计最近 120 帧。evdev 从内核事件计至提交输入，均非端到端延迟。')+'</p>':'')+
   `<p class="tip">${ML.t('从首帧统计至最后一帧。缺帧按解码入口的序号计算。本机往返从浏览器采集手柄到本机核心提交后回执，不含蓝牙、电脑处理或屏幕响应。音频队列单独计时。')}</p>`+
   '<div class="actions">'+btn(ML.t('完成'),'close','primary')+'</div>','report');

@@ -534,6 +534,11 @@ html:lang(en) .presets button{white-space:normal;text-align:left}
 #player #windowGlyph{width:clamp(32px,1.68rem,42px);height:clamp(32px,1.68rem,42px);color:#fff;background:#111b29aa;border-radius:.36rem}
 #player #windowGlyph .ico{height:clamp(21px,1.05rem,26px);width:clamp(21px,1.05rem,26px)}
 #player #windowToggle:active #windowGlyph{background:#38669b}
+#player #ribbon{background:#0c172aaa}
+#player #handle,#player #windowToggle{transition:opacity .18s}
+#player.tools-idle #handle,#player.tools-idle #windowToggle{opacity:0}
+#player #stats{background:#0c142395}
+#player #quickKeys{background:#162034c0}
 #player #stats{top:max(3.28rem,58px)}
 #player #stats.compact{top:.7rem;left:max(3.7rem,66px)}
 @media(max-width:880px){#windowSide{gap:.67rem;margin-left:-.55rem}}

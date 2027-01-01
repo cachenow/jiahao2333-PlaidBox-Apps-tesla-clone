@@ -185,6 +185,54 @@ test('a failed or stalled audio activation leaves a visible retry',async()=>{
  assert.ok(p.muted);assert.equal(state.alerts,2);
  pending[1].resolve();await Promise.resolve();assert.ok(p.muted);
 });
+test('Web Audio resumes in the user gesture, honors mute during loading and recovers a broken worklet',async()=>{
+ const window={},routes=[],started=[];
+ let moduleReady,options,resumes=0,clears=0;
+ class AudioContext{
+  constructor({sampleRate,latencyHint}){
+   this.sampleRate=sampleRate;this.latencyHint=latencyHint;this.currentTime=1;
+   this.audioWorklet={addModule:()=>new Promise(resolve=>{moduleReady=resolve})};
+  }
+  createGain(){return {gain:{value:0},connect(){}}}
+  resume(){resumes++;this.state='running';return Promise.resolve()}
+  suspend(){this.state='suspended';return Promise.resolve()}
+  createBuffer(ch,n,rate){return {getChannelData:()=>new Float32Array(n),duration:n/rate}}
+  createBufferSource(){return {connect(){},start:t=>started.push(t),stop(){}}}
+ }
+ class AudioWorkletNode{
+  constructor(_,name,opts){
+   options=opts;this.name=name;
+   this.port={postMessage:data=>{if(data==='clear')clears++},close(){}};
+  }
+  connect(){} disconnect(){this.disconnected=true}
+ }
+ class MessageChannel{constructor(){this.port1={};this.port2={}}}
+ vm.runInNewContext(source,{window,AudioContext,AudioWorkletNode,MessageChannel,performance:{now:()=>0}});
+ const p=Object.assign(Object.create(window.MoonPlayer.prototype),{
+  settings:{volume:37,lowLatency:true},muted:false,recvAudio:0,nativeRequest:{nativeAudio:true},
+  transport:{route(port,muted){routes.push([!!port,muted]);return true}}
+ });
+ p.initAudio();
+ assert.equal(resumes,1);assert.equal(p.gain.gain.value,.37);assert.equal(p.context.sampleRate,48000);
+ assert.deepEqual(routes,[[false,false]]);
+ p.muted=true;p.silence();
+ moduleReady();await Promise.resolve();
+ assert.equal(options.processorOptions.lowLatency,true);
+ assert.equal(p.gain.gain.value,0);assert.equal(p.routed,false);
+ assert.deepEqual(routes.at(-1),[false,true]);
+ p.muted=false;p.initAudio();await Promise.resolve();
+ const sink=p.worklet,packet=Uint8Array.of(65,0,1,0,1).buffer;
+ assert.equal(p.routed,true);assert.equal(p.gain.gain.value,.37);
+ assert.equal(sink.name,'moon-sink');assert.deepEqual(routes.at(-1),[true,false]);
+ p.muted=true;p.silence();assert.equal(clears,1);
+ p.muted=false;p.initAudio();await Promise.resolve();
+ sink.port.onmessage({data:{packets:42,direct:true}});assert.equal(p.recvAudio,42);
+ sink.onprocessorerror();assert.equal(p.routed,false);assert.equal(sink.disconnected,true);
+ assert.equal(p.worklet,null);assert.deepEqual(routes.at(-1),[false,false]);
+ p.packet(packet);assert.deepEqual(started,[1.03]);
+ sink.port.onmessage({data:{packets:500,direct:true}});assert.equal(p.recvAudio,43);
+ p.muted=true;p.silence();p.packet(packet);assert.deepEqual(started,[1.03]);
+});
 
 test('low latency skips only obsolete presentation and releases every frame',()=>{
  const {player,time}=harness();
@@ -248,18 +296,30 @@ function statusPacket(changes={}){
  for(const [k,v] of Object.entries(changes))fields[Number(k)]=v;
  return fields.join(',');
 }
-test('a standby audio error cannot switch off PipeWire, a failed native sink restores browser audio once',async()=>{
+test('legacy native telemetry cannot mute, re-open or falsely count Web Audio playback',async()=>{
  const {p,pending,state}=delayedResume();
- p.recvAudio=0;p.gain={gain:{value:.7}};
- p.initAudio(true);
- assert.equal(p.gain.gain.value,0);
- pending[0].reject();await Promise.resolve();p.tick();assert.equal(p.muted,false);
+ p.recvAudio=0;p.gain={gain:{value:0}};p.nativeRequest={nativeAudio:true};
+ p.initAudio();
+ assert.equal(p.gain.gain.value,.7);
+ p.context.state='running';pending[0].resolve();await Promise.resolve();
  p.nativeStage(statusPacket({13:2,14:512,18:2048}));
- assert.equal(state.stops,1);assert.equal(state.alerts,0);assert.equal(p.recvAudio,1);
- assert.equal(p.audioStatus,null);
+ assert.equal(state.stops,0);assert.equal(state.alerts,0);assert.equal(p.recvAudio,0);
+ const pcm=[];p.worklet={port:{postMessage:b=>pcm.push(b)}};
+ const packet=Uint8Array.of(65,10,11,12,13).buffer;
+ p.packet(packet);
+ assert.equal(p.recvAudio,1);assert.deepEqual([...new Uint8Array(pcm[0])],[10,11,12,13]);
  p.nativeStage(statusPacket({13:5}));p.nativeStage(statusPacket({13:5}));
- assert.equal(pending.length,2);
- assert.equal(p.gain.gain.value,.7);assert.equal(p.audioStandby,false);
+ assert.equal(pending.length,1);
+ assert.equal(p.gain.gain.value,.7);assert.equal(p.muted,false);
+});
+test('a muted session distinguishes host audio packets from active audio output',()=>{
+ const {player:p}=harness();
+ Object.assign(p,{muted:true,recvAudio:0,frames:8,begin:{at:0,frames:0,rx:0,bytes:0},
+  lastFrame:1000,screen:{width:1280,height:720},network:{audioPackets:122}});
+ assert.equal(p.report().audio,122);
+ assert.equal(p.report().audioPath,null);
+ p.network.audioPackets=0;
+ assert.equal(p.report().audio,0);
 });
 test('native status counts frames once, respects fallback and waits for an active input owner',()=>{
  const {player:p}=harness();

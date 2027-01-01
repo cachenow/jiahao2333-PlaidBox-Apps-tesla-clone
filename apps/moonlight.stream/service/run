@@ -31,7 +31,7 @@ for name in moonlight-core moonlightd; do
     chpst -u tesla:tesla "$RUN/$name" --version >/dev/null
 done
 install -d -m 755 -o root -g root "$RUN/http"
-for name in index.html app.css app.js i18n.js model.js ui.js link.js audio.js controls.js stream.js logo.svg moon.svg; do
+for name in index.html app.css app.js i18n.js model.js ui.js link.js audio.js controls.js overlay.js layer.js stream.js logo.svg moon.svg; do
     test -f "$APP/http/$name" && test ! -L "$APP/http/$name" || exit 1
     install -o root -g root -m 644 "$APP/http/$name" "$RUN/http/$name"
 done

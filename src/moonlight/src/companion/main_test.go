@@ -221,11 +221,16 @@ func testKey(t *testing.T, testOnly any) []byte {
 
 func TestHttpScope(t *testing.T) {
 	s := server{web: t.TempDir()}
-	if e := os.WriteFile(filepath.Join(s.web, "index.html"), []byte("ok"), 0600); e != nil {
-		t.Fatal(e)
+	for _, name := range []string{"index.html", "overlay.js", "layer.js", "private.js"} {
+		if e := os.WriteFile(filepath.Join(s.web, name), []byte("ok"), 0600); e != nil {
+			t.Fatal(e)
+		}
 	}
 	// ServeFile canonicalizes the explicit index name to the containing directory.
-	for route, code := range map[string]int{"/": 200, "/?v=1": 200, "/index.html?v=1": 301, "/unknown": 404, "/service/run": 404, "/bin/moonlightd": 404} {
+	for route, code := range map[string]int{
+		"/": 200, "/?v=1": 200, "/index.html?v=1": 301, "/overlay.js": 200, "/layer.js": 200,
+		"/unknown": 404, "/private.js": 404, "/service/run": 404, "/bin/moonlightd": 404,
+	} {
 		w := httptest.NewRecorder()
 		r := httptest.NewRequest(http.MethodGet, "http://"+endpoint+route, nil)
 		s.handle(w, r)

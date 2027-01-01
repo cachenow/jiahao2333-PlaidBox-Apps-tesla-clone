@@ -63,6 +63,19 @@ test('six settings pages, gamepad modes, help and library use the active languag
  L.select('zh');assert.match(u.config(p,'gamepad',{}),/测试手柄/);
  assert.match(u.computers([],()=>({}),'',false),/连接你的电脑/);
 });
+test('audio playback settings and system info only offer Web Audio in both languages',()=>{
+ const u=ui(),legacy={...ML.defaults,nativeAudio:true};
+ for(const lang of ['zh','en']){
+  L.select(lang);
+  const audio=u.config(legacy,'audio',{}),system=u.config(legacy,'system',{});
+  for(const html of [audio,system]){
+   assert.match(html,/Web Audio/);
+   assert.doesNotMatch(html,/nativeAudio|PipeWire|原生音频|Native audio|音频首选|Preferred audio/);
+  }
+  assert.match(audio,lang==='zh'?/保留电脑上的声音/:/Keep audio playing on the PC/);
+  assert.match(system,lang==='zh'?/音频输出/:/Audio output/);
+ }
+});
 test('localized diagnostics cover numeric errors, native stages and all Go templates',()=>{
  inEnglish();
  const gd=path.join(__dirname,'../src/companion');

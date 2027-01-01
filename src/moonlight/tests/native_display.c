@@ -3,6 +3,7 @@
 // importer arguments independently from driver support on the vehicle.
 #undef NDEBUG
 #include "../src/native_surface.c"
+#include "../src/native_tiles.c"
 #include "../src/native_gl.c"
 #include <assert.h>
 #include <stdio.h>
@@ -75,7 +76,31 @@ static void test_parent(void){
     a.visual=NULL; assert(!usable(&a)); a.visual=&visual;
     visual.blue_mask=0xff0000; assert(!usable(&a));
 }
+static void test_tiles(void){
+    // Three pixels, a translucent pair followed by one opaque literal.
+    uint8_t msg[]={14,3,0,9,0,3,0,1,0,0,0,10,0,0,0,0,129,255,20,0,128,0,22,33,44,255};
+    assert(!tiles_receive(msg,16));
+    assert(tiles_receive(msg,21));
+    assert(!tiles_take(3,9).pixels);
+    uint8_t second[21];memcpy(second,msg,16);memcpy(second+16,msg+21,5);
+    second[15]=6;assert(!tiles_receive(second,21));
+    second[15]=5;assert(tiles_receive(second,21));
+    assert(!tiles_take(3,8).pixels);
+    struct tile_image t=tiles_take(3,9);
+    const uint8_t expected[]={128,10,0,128,128,10,0,128,22,33,44,255};
+    assert(t.pixels && t.w==3 && t.h==1 && !memcmp(t.pixels,expected,12));free(t.pixels);
+    assert(!tiles_take(3,9).pixels);
+    msg[16]=131;assert(!tiles_receive(msg,sizeof msg));
+    msg[16]=127;assert(!tiles_receive(msg,sizeof msg));
+    msg[16]=129;msg[1]=MAX_HOLES;assert(!tiles_receive(msg,sizeof msg));
+    msg[1]=0;msg[4]=255;assert(!tiles_receive(msg,sizeof msg));
+    msg[4]=0;msg[7]=2;assert(!tiles_receive(msg,sizeof msg));
+    msg[7]=1;assert(tiles_receive(msg,sizeof msg));tiles_clear();
+    assert(!tiles_take(0,9).pixels);
+    puts("ok: local RGBA, partial update, bounds, stale and malformed tiles");
+}
 int main(void){
+    test_tiles();
     test_parent();
     static const int frames[][2]={{960,540},{1280,720},{1280,800},{1600,900},{1920,1080},{1920,1200}};
     static const int targets[][2]={{480,260},{1024,768},{1180,1040},{1876,1098},{1920,1200},{3072,2048}};

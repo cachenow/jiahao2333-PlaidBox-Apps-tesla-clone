@@ -178,11 +178,14 @@ func allowedInput(p []byte, single bool) bool {
 }
 
 func validInput(p []byte) bool {
+	if len(p) > 0 && p[0] == 14 {
+		return validTileChunk(p)
+	}
 	if len(p) < 1 || len(p) > 513 {
 		return false
 	}
 	sizes := [...]int{0, 5, 3, 5, 3, 4, 13, 1, 0, 10, 15, 3, 19}
-	if p[0] == 13 {
+	if p[0] == 13 || p[0] == 15 {
 		return validLayout(p)
 	}
 	if p[0] == 8 {

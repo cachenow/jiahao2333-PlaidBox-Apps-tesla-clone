@@ -22,7 +22,7 @@ import (
 )
 
 const endpoint = "127.0.0.1:49542"
-const version = "2.5.1"
+const version = "2.5.2"
 
 type command struct {
 	Op          string `json:"op"`
@@ -109,7 +109,8 @@ func (s *session) emit(msg event) error {
 }
 func (s *session) reader(ctx context.Context, cancel context.CancelFunc) {
 	defer cancel()
-	s.ws.SetReadLimit(2048)
+	// Only local texture chunks may exceed the old command budget.
+	s.ws.SetReadLimit(maxTileMessage)
 	_ = s.ws.SetReadDeadline(time.Now().Add(24 * time.Second))
 	s.ws.SetPongHandler(func(string) error { return s.ws.SetReadDeadline(time.Now().Add(24 * time.Second)) })
 	for {
@@ -126,12 +127,21 @@ func (s *session) reader(ctx context.Context, cancel context.CancelFunc) {
 			case <-ctx.Done():
 				return
 			default:
-				return
+				// A full refresh may need several ordered chunks per tile.
+				// Backpressure the socket briefly rather than growing the
+				// queue, dropping a button release or losing a partial tile.
+				select {
+				case s.input <- b:
+				case <-ctx.Done():
+					return
+				case <-time.After(150 * time.Millisecond):
+					return
+				}
 			}
 			continue
 		}
 		var q command
-		if json.Unmarshal(b, &q) != nil {
+		if len(b) > 2048 || json.Unmarshal(b, &q) != nil {
 			return
 		}
 		if q.Op == "stop" {
@@ -477,7 +487,7 @@ func (srv *server) handle(w http.ResponseWriter, r *http.Request) {
 			name = "index.html"
 		}
 		switch name {
-		case "index.html", "app.css", "app.js", "stream.js", "link.js", "audio.js", "moon.svg", "logo.svg", "controls.js", "ui.js", "model.js", "i18n.js":
+		case "index.html", "app.css", "app.js", "stream.js", "link.js", "audio.js", "overlay.js", "layer.js", "moon.svg", "logo.svg", "controls.js", "ui.js", "model.js", "i18n.js":
 		default:
 			http.NotFound(w, r)
 			return

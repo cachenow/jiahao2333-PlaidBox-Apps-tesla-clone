@@ -2,7 +2,7 @@
 // Shared by the player, touch UI and offline tests. No browser flags or fixture paths.
 (function(scope) {
 'use strict';
-const version='2.5.1';
+const version='2.5.2';
 const locale=scope.MoonLocale||(typeof require==='function'&&require('./i18n.js'));
 const t=locale.t;
 const modes=[
@@ -19,7 +19,7 @@ const profiles={h264:'avc1.64002A',hevc:'hev1.1.6.L123.B0',av1:'av01.0.09M.08'};
 const defaults=Object.freeze({
  width:1280,height:720,fps:30,kbps:6000,codec:'auto',decoder:'auto',fit:'contain',stats:false,
  audio:true,volume:85,keepAudio:true,mode:'direct',sensitivity:130,mouseSwap:false,gamepad:true,
- padMode:'single',padSource:'auto',nativePad:true,nativeAudio:true,lowLatency:true,onScreen:false,rumble:true,padOpacity:78,deadzone:13,swapAB:false,hideTitles:false,art:true,
+ padMode:'single',padSource:'auto',nativePad:true,nativeAudio:false,lowLatency:true,onScreen:false,rumble:true,padOpacity:78,deadzone:13,swapAB:false,hideTitles:false,art:true,
  language:'auto',details:true,condensed:false,compositor:true,planar:true
 });
 const one=(x,options,otherwise)=>options.includes(x)?x:otherwise;
@@ -27,6 +27,8 @@ const limit=(n,min,max,fallback)=>Number.isFinite(n)?Math.max(min,Math.min(max,M
 function normalize(v){
  const p=v&&typeof v==='object'?v:{},out={...defaults};
  for(const k in defaults)if(typeof defaults[k]==='boolean'&&typeof p[k]==='boolean')out[k]=p[k];
+ // 2.5.0–2.5.1 saved true by default. Keep other preferences on upgrade.
+ out.nativeAudio=false;
  const m=modes.find(m=>m.width===p.width&&m.height===p.height)||modes[1];
  Object.assign(out,{width:m.width,height:m.height,fps:p.fps===60?60:30,
   language:locale.preference(p.language),padMode:one(p.padMode,['single','multi'],'single'),padSource:one(p.padSource,['auto','1','2','3','4'],'auto'),
@@ -252,7 +254,7 @@ function counters(value){
 function nativeOptions(p){
  const video=(p.codec==='av1'||p.compat&&!p.planar)?0:p.decoder==='native'?2:p.decoder==='auto'?1:0;
  const pad=!!(p.nativePad&&p.gamepad&&p.padMode==='single'&&p.padSource==='auto');
- return {nativeVideo:video,nativeAudio:!!p.nativeAudio,nativePad:pad,padDeadzone:p.deadzone,padSwap:!!p.swapAB};
+ return {nativeVideo:video,nativeAudio:false,nativePad:pad,padDeadzone:p.deadzone,padSwap:!!p.swapAB};
 }
 function nativeMetrics(raw){
  if(typeof raw!=='string'||raw.length>420||!/^\d+(,\d+){26}$/.test(raw))return null;

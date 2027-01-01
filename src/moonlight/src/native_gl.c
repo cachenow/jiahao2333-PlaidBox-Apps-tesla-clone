@@ -21,7 +21,8 @@
     X(glUseProgram) X(glGetUniformLocation) X(glUniform1i) X(glUniform1f) X(glGenTextures) \
     X(glActiveTexture) X(glBindTexture) X(glTexParameteri) X(glPixelStorei) X(glTexImage2D) \
     X(glTexSubImage2D) X(glDeleteTextures) X(glVertexAttribPointer) X(glEnableVertexAttribArray) \
-    X(glViewport) X(glClearColor) X(glClear) X(glDrawArrays) X(glFinish)
+    X(glViewport) X(glClearColor) X(glClear) X(glDrawArrays) X(glFinish) \
+    X(glEnable) X(glDisable) X(glBlendFunc) X(glDeleteProgram)
 #define DECL(f) static __typeof__(&f) p_##f;
 EGL_FUN(DECL)
 GL_FUN(DECL)
@@ -61,14 +62,14 @@ static const char fragment[]=
     "vec3 rgb=vec3(y)+c.x*mix(vec3(0.,-.344136,1.772),vec3(0.,-.187324,1.8556),hd)"
     "+c.y*mix(vec3(1.402,-.714136,0.),vec3(1.5748,-.468124,0.),hd);"
     "gl_FragColor=vec4(rgb,1.);}";
-static bool compile(GLenum type,const char *source) {
+static bool compile(GLuint target,GLenum type,const char *source) {
     GLuint s=p_glCreateShader(type);
     if (!s) return false;
     p_glShaderSource(s,1,&source,NULL);
     p_glCompileShader(s);
     GLint ok=0;
     p_glGetShaderiv(s,GL_COMPILE_STATUS,&ok);
-    if (ok) p_glAttachShader(program,s);
+    if (ok) p_glAttachShader(target,s);
     p_glDeleteShader(s);
     return ok!=0;
 }
@@ -80,6 +81,7 @@ static void sampler(int index,GLuint texture) {
     p_glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
     p_glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
 }
+#include "layer_gl.h"
 bool gpu_init(struct view *v) {
     void *lib=dlopen("libEGL.so.1",RTLD_NOW|RTLD_LOCAL);
     EGL_FUN(LOAD)
@@ -117,7 +119,7 @@ bool gpu_init(struct view *v) {
         bind_image=(PFNGLEGLIMAGETARGETTEXTURE2DOESPROC)p_eglGetProcAddress("glEGLImageTargetTexture2DOES");
     }
     program=p_glCreateProgram();
-    if (!program || !compile(GL_VERTEX_SHADER,vertex) || !compile(GL_FRAGMENT_SHADER,fragment)) return false;
+    if (!program || !compile(program,GL_VERTEX_SHADER,vertex) || !compile(program,GL_FRAGMENT_SHADER,fragment)) return false;
     p_glBindAttribLocation(program,0,"pos");
     p_glBindAttribLocation(program,1,"uv");
     p_glLinkProgram(program);
@@ -140,9 +142,12 @@ bool gpu_init(struct view *v) {
         p_glTexImage2D(GL_TEXTURE_2D,0,GL_LUMINANCE,1,1,0,GL_LUMINANCE,GL_UNSIGNED_BYTE,&neutral);
     }
     p_glClearColor(0,0,0,1);
-    return p_glGetError()==GL_NO_ERROR;
+    if(p_glGetError()!=GL_NO_ERROR)return false;
+    layer_init();
+    return true;
 }
 void gpu_end(void) {
+    layer_reset();
     if (initialized) {
         p_eglMakeCurrent(display,EGL_NO_SURFACE,EGL_NO_SURFACE,EGL_NO_CONTEXT);
         if (ctx) p_eglDestroyContext(display,ctx);
@@ -237,6 +242,7 @@ bool gpu_draw(struct view *v,const AVFrame *f,const AVDRMFrameDescriptor *drm) {
     p_glVertexAttribPointer(0,2,GL_FLOAT,GL_FALSE,4*sizeof(GLfloat),points);
     p_glVertexAttribPointer(1,2,GL_FLOAT,GL_FALSE,4*sizeof(GLfloat),points+2);
     p_glDrawArrays(GL_TRIANGLE_STRIP,0,4);
+    if(v->overlay.count)layer_draw(v);
     // Keep the mapped VA frame alive until the GPU has consumed both planes.
     if (drm) p_glFinish();
     success=p_glGetError()==GL_NO_ERROR && p_eglSwapBuffers(display,surface);

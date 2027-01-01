@@ -1,11 +1,22 @@
-# Moonlight 2.5.1
+# Moonlight 2.5.2
 
 Moonlight 让驻车用户从 QtCar 连接自己的 Sunshine 电脑。车机界面使用 Chromium，配对和串流由本地伴生服务处理。应用只在前台工作，沿用 PlaidBox 的驻车与视频限制。
 
-- **适用范围**　[应用清单](../../apps/moonlight.stream/tpkg.json) 的安装筛选条件是 INFOZ、Model Y 横屏、固件 2026.26 起和 Chromium 115 起。仅提供 Dock 入口，权限等级为 L4。
+- **适用范围**　[应用清单](../../apps/moonlight.stream/tpkg.json) 的安装筛选条件是 INFOZ、Model 3 和 Model Y 横屏、固件 2026.26 起和 Chromium 115 起。仅提供 Dock 入口，权限等级为 L4。
 - **使用**　添加 Sunshine 主机地址，核对名称后配对，点应用封面启动。支持可达的 LAN 主机或已有的 Tailscale 路由。应用不配置 VPN，不更改系统路由。
 - **窗口**　左上角按钮在原有顶栏内，播放过程中覆盖在画面左上角。若 QtCar 已完成同一次触摸触发的大小切换，应用直接确认目标状态。没有额外的顶栏高度。
-- **媒体**　原生路径可尝试 VA-API、FFmpeg、X11 和 PipeWire。也支持 WebCodecs、浏览器音频和浏览器手柄。可选原生输入只读取可访问的游戏手柄设备。
+- **媒体**　视频支持 VA-API、FFmpeg 和浏览器 WebCodecs。原生 EGL 路径按需更新半透明工具栏和触屏按键，顶部按钮闲置后收起。保留原生 Opus 解码，统一经 Web Audio 播放，低延迟模式下 AudioWorklet 动态调节缓冲。旧版原生音频选项不再生效。
+- **手柄**　支持浏览器手柄。可选原生输入只读取可访问的游戏手柄设备。
+
+## 原车 4G 串流建议
+
+根据 **2.5.1** 的驻车实测反馈，车机使用原厂 4G 网络，且通过 Tailscale 与 Sunshine 主机建立 **UDP 点对点直连（direct）** 时，**1920 × 1080、30 FPS、视频目标码率约 10 Mbps** 在画面细节、帧率稳定性和操作响应之间取得了较好的平衡。使用 2.5.2 时，建议先以这组参数试串流，再根据实际链路质量调整。
+
+在 **设置 → 视频** 中分别选择 1080p、30 FPS，将视频码率调至 10 Mbps 并保存。这个组合需要手动设置，「高清」预设为 60 FPS。升级会保留已有的画质设置。
+
+- 10 Mbps 仅指视频目标码率，链路还要为音频、纠错和隧道封装预留带宽。信号质量、基站负载和主机上行均会影响体验。
+- 若出现持续缺帧或断音，先把码率逐步降到 8 或 6 Mbps，必要时改用 720p、30 FPS。
+- 如果 Tailscale 显示 `relay`（DERP 中继）且往返延迟偏高，优先检查能否恢复直连。降低码率能减轻拥塞，无法消除中继绕行带来的延迟。
 
 ## 源码布局
 
@@ -47,8 +58,10 @@ python3 sdk/tesla_app_sdk.py pack apps/moonlight.stream -o dist/moonlight --sign
 
 ## 测试边界
 
-测试者在 2023 款 Model Y（AMD INFOZ，固件 2026.26.200.11）上反馈视频、音频和手柄识别正常，并确认已验证 P/D 挡切换、休眠唤醒、重启和卸载。实车 PlaidBox 为测试时的最新版，未单独记录精确版本号。实车 GPU 解码路径和端到端延迟没有单独测量。
+2.5.2 在独立仓库和社区目录分别完成构建、前端测试、Go 测试与 ABI 检查。测试者已确认完成 2.5.2 实车复测，详见 [PR #19](https://github.com/jiahao2333/PlaidBox-Apps/pull/19)。
 
-模拟器另行覆盖了从 2.5.0 升级、Sunshine 配对、原生 X11 与 WebCodecs 两种路径各 16 次窗口切换。请按[贡献指南](../../CONTRIBUTING.md)在相应硬件上复测。
+**2.5.1 历史记录**　测试者在 2023 款 Model Y（AMD INFOZ，固件 2026.26.200.11）上反馈视频、音频和手柄识别正常，并确认已验证 P/D 挡切换、休眠唤醒、重启和卸载。实车 PlaidBox 为测试时的最新版，未单独记录精确版本号。实车 GPU 解码路径和端到端延迟没有单独测量。
+
+2.5.1 模拟器另行覆盖了从 2.5.0 升级、Sunshine 配对、原生 X11 与 WebCodecs 两种路径各 16 次窗口切换。请按[贡献指南](../../CONTRIBUTING.md)在相应硬件上复测。
 
 项目代码使用 AGPL-3.0。Moonlight Common C、ENet、nanors 及 Go 依赖按各自许可使用，见[第三方声明](../../apps/moonlight.stream/licenses/NOTICE.txt)。分发二进制时请同时提供对应源码、构建脚本和许可文本。

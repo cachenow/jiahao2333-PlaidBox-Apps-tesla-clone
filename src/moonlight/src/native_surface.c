@@ -240,6 +240,11 @@ bool view_set(struct view *v,const struct layout *ui) {
         v->repaint=true;
     }
     fit=ui->fit;
+    // Subtract only DOM controls for which a matching texture is unavailable.
+    // X11-only output and the editable input continue to use the browser.
+    struct layout visible_holes=*ui;
+    if(v->gl)gpu_prepare_ui(v,&visible_holes);
+    ui=&visible_holes;
     if (!have_shape || last.count!=ui->count || memcmp(last.holes,ui->holes,ui->count*sizeof(*ui->holes))) {
         XRectangle clips[MAX_HOLES];
         int w=v->attr.width,h=v->attr.height;
@@ -387,6 +392,7 @@ unsigned view_draw(struct view *v,const AVFrame *frame,const AVDRMFrameDescripto
     return hw?PATH_X11_HW:PATH_X11_CPU;
 }
 void view_end(struct view *v) {
+    tiles_clear();
     if (!v->d) return;
     if (v->gl) gpu_end();
     if (scaler) {p_sws_freeContext(scaler);scaler=NULL;}

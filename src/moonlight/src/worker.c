@@ -298,10 +298,20 @@ static void native_report(void) {
 }
 
 static void update_ui(const uint8_t *p,size_t n) {
-    if(n<5 || p[1]>15 || p[2]>2 || p[3]>100 || p[4]>MAX_HOLES || n!=5u+8u*p[4])return;
+    unsigned stride=p[0]==15?11:8,slots=0;
+    if(n<5 || p[1]>15 || p[2]>2 || p[3]>100 || p[4]>MAX_HOLES || n!=5u+stride*p[4])return;
     struct layout cfg={.flags=p[1],.fit=p[2],.volume=p[3],.count=p[4]};
     for(unsigned i=0;i<cfg.count;i++) {
-        const uint8_t *t=p+5+8*i;
+        const uint8_t *t=p+5+stride*i;
+        if(stride==11) {
+            unsigned slot=t[8],rev=u16(t+9);
+            if(slot==255 && !rev) { /* explicit DOM hole */ }
+            else if(slot>=MAX_HOLES || !rev || (slots&(1u<<slot)))return;
+            else {
+                slots|=1u<<slot;
+                cfg.refs[i]=(struct tile_ref){rev,slot};
+            }
+        }
         struct rect r={u16(t),u16(t+2),u16(t+4),u16(t+6)};
         if(!r.w || !r.h || r.x+r.w>65535 || r.y+r.h>65535)return;
         cfg.holes[i]=r;
@@ -344,7 +354,8 @@ static void input(const uint8_t *p,size_t n){
         }
         break;
     case 11: if(n==3) LiSendHighResHScrollEvent(i16(p+1));break;
-    case 13: if(native) update_ui(p,n);break;
+    case 13: case 15: if(native) update_ui(p,n);break;
+    case 14: if((native&(NVIDEO_AUTO|NVIDEO_ON)) && video_active())tiles_receive(p,n);break;
     }
 }
 static int stream(void) {
@@ -374,6 +385,8 @@ static int stream(void) {
         native=s[at+2];deadzone=s[at+3];
         if(s[at+1]!=0x25 || (native&~31) || (native&3)==3 ||
            deadzone<3 || deadzone>32){free(s);return 2;}
+        // 2.5.2 also ignores the legacy direct output bit at the worker.
+        native &= ~NSOUND;
     }
     conf.packetSize=1024;conf.streamingRemotely=s[at]?STREAM_CFG_REMOTE:STREAM_CFG_AUTO;
     conf.audioConfiguration=AUDIO_CONFIGURATION_STEREO;conf.supportedVideoFormats=video_format;
@@ -435,7 +448,7 @@ static int stream(void) {
         if(k<0 && errno==EINTR)continue;
         if(k<0 || (fd[0].revents&(POLLERR|POLLHUP|POLLNVAL)))break;
         if(fd[0].revents&POLLIN){
-            uint8_t *cmd=receive('I',&n,1024);
+            uint8_t *cmd=receive('I',&n,16400);
             if(!cmd || !n){free(cmd);break;}
             input(cmd,n);free(cmd);
         }
@@ -460,7 +473,7 @@ static int stream(void) {
 }
 int main(int argc,char **argv){
     if(argc!=2)return 2;
-    if(!strcmp(argv[1],"--version")){puts("moonlight-core 2.5.1 / b9260364");return 0;}
+    if(!strcmp(argv[1],"--version")){puts("moonlight-core 2.5.2 / b9260364");return 0;}
     planar=!strcmp(argv[1],"--check-planar") || !strcmp(argv[1],"--check-planar-hevc");
     if(planar || !strcmp(argv[1],"--check-compat") || !strcmp(argv[1],"--check-hevc")){
         if(!compat_init(NULL,!strcmp(argv[1],"--check-hevc") || !strcmp(argv[1],"--check-planar-hevc"),planar))return 1;
