@@ -7,11 +7,16 @@
 //! cleanly on the very first keyframe and recovers instantly on reconnect or D-gear fallback.
 
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use bytes::{BufMut, Bytes, BytesMut};
-use cars_airplay::{AudioCodecKind, AudioFormat, AudioStreamId, MediaSink, VideoCodec};
+use cars_airplay::microphone::{MicrophoneCounters, MicrophonePacketizer};
+use cars_airplay::{
+    AudioCodecKind, AudioFormat, AudioStreamId, MediaSink, MicrophoneConfig, MicrophoneUplink, VideoCodec,
+};
 use cars_plist::{Dict, Value};
 use parking_lot::{Mutex, RwLock};
 use symphonia::core::codecs::audio::well_known::CODEC_ID_AAC;
@@ -45,6 +50,9 @@ pub struct VideoStatsSnapshot {
     pub has_cached_idr: bool,
     pub audio_packets_total: u64,
     pub audio_desc: String,
+    pub mic_active: bool,
+    pub mic_packets_total: u64,
+    pub mic_source: String,
     pub decoder_generation: u64,
 }
 
@@ -117,11 +125,467 @@ fn audio_specific_config(sample_rate: u32, channels: u16) -> [u8; 2] {
     ((object_type << 11) | (freq_idx << 7) | (ch_cfg << 3)).to_be_bytes()
 }
 
+struct ActiveMicWorker {
+    stop: Arc<AtomicBool>,
+    active_pid: Arc<Mutex<Option<u32>>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ActiveMicWorker {
+    fn stop_and_join(mut self) {
+        self.stop.store(true, Ordering::Release);
+        {
+            let pid_guard = self.active_pid.lock();
+            if let Some(pid) = *pid_guard {
+                if pid > 0 && pid <= i32::MAX as u32 {
+                    unsafe {
+                        libc::kill(pid as libc::pid_t, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn read_exact_frame_fd(
+    stdout: &mut std::process::ChildStdout,
+    buf: &mut [u8],
+    stop: &AtomicBool,
+    first_frame_deadline: Option<std::time::Instant>,
+) -> bool {
+    use std::io::Read as _;
+    use std::os::fd::AsRawFd as _;
+
+    let fd = stdout.as_raw_fd();
+    let mut off = 0usize;
+    while off < buf.len() {
+        if stop.load(Ordering::Acquire) {
+            return false;
+        }
+        if let Some(dl) = first_frame_deadline
+            && std::time::Instant::now() >= dl
+        {
+            return false;
+        }
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, 150) };
+        if rc == 0 {
+            continue;
+        }
+        if rc < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return false;
+        }
+        if (pfd.revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+            return false;
+        }
+        match stdout.read(&mut buf[off..]) {
+            Ok(0) => return false,
+            Ok(n) => off += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+    !stop.load(Ordering::Acquire)
+}
+
+fn build_gst_opus_args(dev: &str, bitrate: u32, local_port: u16) -> Vec<String> {
+    vec![
+        "-q".to_owned(),
+        "alsasrc".to_owned(),
+        format!("device={dev}"),
+        "buffer-time=120000".to_owned(),
+        "latency-time=20000".to_owned(),
+        "!".to_owned(),
+        "audioconvert".to_owned(),
+        "!".to_owned(),
+        "audioresample".to_owned(),
+        "!".to_owned(),
+        "audio/x-raw,format=S16LE,rate=48000,channels=1".to_owned(),
+        "!".to_owned(),
+        "opusenc".to_owned(),
+        "audio-type=voice".to_owned(),
+        format!("bitrate={bitrate}"),
+        "frame-size=20".to_owned(),
+        "complexity=5".to_owned(),
+        "!".to_owned(),
+        "udpsink".to_owned(),
+        "host=127.0.0.1".to_owned(),
+        format!("port={local_port}"),
+        "sync=false".to_owned(),
+        "async=false".to_owned(),
+    ]
+}
+
+fn spawn_mic_uplink_worker(
+    config: MicrophoneConfig,
+    uplink: MicrophoneUplink,
+    mic_packets_total: Arc<AtomicU64>,
+    mic_source: Arc<RwLock<String>>,
+    mic_active_streams: Arc<AtomicU64>,
+) -> Option<ActiveMicWorker> {
+    spawn_mic_uplink_worker_inner(
+        config,
+        uplink,
+        mic_packets_total,
+        mic_source,
+        mic_active_streams,
+        None,
+    )
+}
+
+fn spawn_mic_uplink_worker_inner(
+    config: MicrophoneConfig,
+    uplink: MicrophoneUplink,
+    mic_packets_total: Arc<AtomicU64>,
+    mic_source: Arc<RwLock<String>>,
+    mic_active_streams: Arc<AtomicU64>,
+    opus_test_injector: Option<Box<dyn FnOnce(u16) + Send>>,
+) -> Option<ActiveMicWorker> {
+    let is_opus = match config.codec {
+        AudioCodecKind::Lpcm => {
+            if !matches!(config.sample_rate, 8_000 | 16_000 | 24_000 | 32_000 | 48_000)
+                || !(1..=2).contains(&config.channels)
+            {
+                tracing::warn!(
+                    "[carplay-mic] unsupported LPCM capture params rate={} ch={}",
+                    config.sample_rate,
+                    config.channels
+                );
+                return None;
+            }
+            let frame_bytes = config.frame_bytes();
+            if frame_bytes == 0 || frame_bytes > 8192 {
+                return None;
+            }
+            false
+        }
+        AudioCodecKind::Opus => {
+            if config.sample_rate != 48_000 || config.channels != 1 {
+                tracing::warn!(
+                    "[carplay-mic] unsupported Opus capture params rate={} ch={}",
+                    config.sample_rate,
+                    config.channels
+                );
+                return None;
+            }
+            true
+        }
+        other => {
+            tracing::warn!("[carplay-mic] unsupported microphone codec {other:?}; skipping uplink");
+            return None;
+        }
+    };
+
+    let bind_addr = if uplink.destination().is_ipv4() {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+    } else {
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+    };
+    let udp_sock = match uplink.net().udp_bind(bind_addr) {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!("[carplay-mic] udp_bind({bind_addr}) failed: {e}");
+            return None;
+        }
+    };
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let active_pid: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
+    let stop_bg = stop.clone();
+    let pid_bg = active_pid.clone();
+
+    let handle = std::thread::Builder::new()
+        .name("carplay-mic-uplink".to_owned())
+        .spawn(move || {
+            let custom_dev = std::env::var("CARPLAY_ALSA_MIC_DEV")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let candidates: Vec<String> = match custom_dev {
+                Some(d) => vec![d],
+                None => vec![
+                    "plug:speechrec".to_owned(),
+                    "speechrec".to_owned(),
+                    "default".to_owned(),
+                ],
+            };
+
+            let dest = uplink.destination();
+            let rtp_samples = config.rtp_samples_per_packet();
+            let mut counters = MicrophoneCounters::default();
+            let mut marked_active = false;
+
+            if is_opus {
+                let Ok(local_rx) = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)) else {
+                    tracing::warn!("[carplay-mic] bind local loopback UDP socket for Opus capture failed");
+                    udp_sock.close();
+                    drop(udp_sock);
+                    return;
+                };
+                let _ = local_rx.set_read_timeout(Some(std::time::Duration::from_millis(150)));
+                let Ok(local_port) = local_rx.local_addr().map(|a| a.port()) else {
+                    udp_sock.close();
+                    drop(udp_sock);
+                    return;
+                };
+                let bitrate = config.bitrate.unwrap_or(32_000).clamp(12_000, 128_000);
+                let mut opus_buf = [0u8; 1536];
+
+                if let Some(injector) = opus_test_injector {
+                    injector(local_port);
+                    let mut opened_any = false;
+                    while !stop_bg.load(Ordering::Acquire) {
+                        match local_rx.recv_from(&mut opus_buf) {
+                            Ok((n, peer))
+                                if peer.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST)
+                                    && (1..=1500).contains(&n) =>
+                            {
+                                if !opened_any {
+                                    opened_any = true;
+                                    if !marked_active {
+                                        marked_active = true;
+                                        mic_active_streams.fetch_add(1, Ordering::AcqRel);
+                                    }
+                                    *mic_source.write() = "test 48000Hz Opus".to_owned();
+                                }
+                                if let Ok(pkt) = MicrophonePacketizer::seal_packet(
+                                    &config.key,
+                                    config.payload_type,
+                                    &mut counters,
+                                    &opus_buf[..n],
+                                    rtp_samples,
+                                ) {
+                                    if udp_sock.send_to(&pkt, dest).is_ok() {
+                                        mic_packets_total.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    std::io::ErrorKind::WouldBlock
+                                        | std::io::ErrorKind::TimedOut
+                                        | std::io::ErrorKind::Interrupted
+                                ) => {}
+                            Err(_) => break,
+                        }
+                    }
+                } else {
+                    let gst_bin = std::env::var("CARPLAY_GST_LAUNCH_BIN")
+                        .ok()
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "/usr/bin/gst-launch-1.0".to_owned());
+
+                    for dev in candidates {
+                        if stop_bg.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let args = build_gst_opus_args(&dev, bitrate, local_port);
+                        let Ok(mut child) = Command::new(&gst_bin)
+                            .args(&args)
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .spawn()
+                        else {
+                            continue;
+                        };
+                        {
+                            *pid_bg.lock() = Some(child.id());
+                        }
+                        let mut opened_any = false;
+                        let cand_started = std::time::Instant::now();
+                        while !stop_bg.load(Ordering::Acquire) {
+                            match local_rx.recv_from(&mut opus_buf) {
+                                Ok((n, peer))
+                                    if peer.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST)
+                                        && (1..=1500).contains(&n) =>
+                                {
+                                    if !opened_any {
+                                        opened_any = true;
+                                        if !marked_active {
+                                            marked_active = true;
+                                            mic_active_streams.fetch_add(1, Ordering::AcqRel);
+                                        }
+                                        *mic_source.write() = format!("{dev} 48000Hz Opus");
+                                        tracing::info!(
+                                            "[carplay-mic] Opus uplink active source={dev} bitrate={bitrate} dest={dest}"
+                                        );
+                                    }
+                                    if let Ok(pkt) = MicrophonePacketizer::seal_packet(
+                                        &config.key,
+                                        config.payload_type,
+                                        &mut counters,
+                                        &opus_buf[..n],
+                                        rtp_samples,
+                                    ) {
+                                        if udp_sock.send_to(&pkt, dest).is_ok() {
+                                            mic_packets_total.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(e)
+                                    if matches!(
+                                        e.kind(),
+                                        std::io::ErrorKind::WouldBlock
+                                            | std::io::ErrorKind::TimedOut
+                                            | std::io::ErrorKind::Interrupted
+                                    ) =>
+                                {
+                                    if let Ok(Some(_)) = child.try_wait() {
+                                        break;
+                                    }
+                                    if !opened_any && cand_started.elapsed() >= std::time::Duration::from_secs(2) {
+                                        tracing::warn!("[carplay-mic] Opus capture stalled on {dev}; trying next ALSA candidate");
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+
+                        {
+                            *pid_bg.lock() = None;
+                        }
+                        let _ = child.kill();
+                        let _ = child.wait();
+
+                        if opened_any || stop_bg.load(Ordering::Acquire) {
+                            break;
+                        }
+                    }
+                }
+            } else {
+                let frame_bytes = config.frame_bytes();
+                let arecord_bin = std::env::var("CARPLAY_ARECORD_BIN")
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "/usr/bin/arecord".to_owned());
+
+                let ch_s = config.channels.to_string();
+                let rate_s = config.sample_rate.to_string();
+                let mut pcm_le = vec![0u8; frame_bytes];
+
+                for dev in candidates {
+                    if stop_bg.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let Ok(mut child) = Command::new(&arecord_bin)
+                        .args([
+                            "-q",
+                            "-D",
+                            &dev,
+                            "-t",
+                            "raw",
+                            "-f",
+                            "S16_LE",
+                            "-c",
+                            &ch_s,
+                            "-r",
+                            &rate_s,
+                            "--period-time=20000",
+                            "--buffer-time=120000",
+                        ])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::null())
+                        .spawn()
+                    else {
+                        continue;
+                    };
+
+                    {
+                        *pid_bg.lock() = Some(child.id());
+                    }
+                    let mut opened_any = false;
+                    let first_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                    if let Some(mut stdout) = child.stdout.take() {
+                        while !stop_bg.load(Ordering::Acquire) {
+                            let dl = if opened_any { None } else { Some(first_deadline) };
+                            if !read_exact_frame_fd(&mut stdout, &mut pcm_le, &stop_bg, dl) {
+                                if !opened_any && std::time::Instant::now() >= first_deadline {
+                                    tracing::warn!("[carplay-mic] LPCM capture stalled on {dev}; trying next ALSA candidate");
+                                }
+                                break;
+                            }
+                            if !opened_any {
+                                opened_any = true;
+                                if !marked_active {
+                                    marked_active = true;
+                                    mic_active_streams.fetch_add(1, Ordering::AcqRel);
+                                }
+                                *mic_source.write() = format!("{dev} {}Hz", config.sample_rate);
+                                tracing::info!(
+                                    "[carplay-mic] LPCM uplink active source={dev} rate={}Hz ch={} frame={}B dest={dest}",
+                                    config.sample_rate,
+                                    config.channels,
+                                    frame_bytes
+                                );
+                            }
+                            let wire_pcm = MicrophonePacketizer::to_wire_pcm(&pcm_le);
+                            if let Ok(pkt) = MicrophonePacketizer::seal_packet(
+                                &config.key,
+                                config.payload_type,
+                                &mut counters,
+                                &wire_pcm,
+                                rtp_samples,
+                            ) {
+                                if udp_sock.send_to(&pkt, dest).is_ok() {
+                                    mic_packets_total.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                    }
+
+                    // Clear active_pid BEFORE reaping child so stop_and_join can never signal a recycled PID
+                    {
+                        *pid_bg.lock() = None;
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+
+                    if opened_any || stop_bg.load(Ordering::Acquire) {
+                        break;
+                    }
+                }
+            }
+
+            if marked_active {
+                mic_active_streams.fetch_sub(1, Ordering::AcqRel);
+            }
+            udp_sock.close();
+            drop(udp_sock);
+        })
+        .ok()?;
+
+    Some(ActiveMicWorker {
+        stop,
+        active_pid,
+        handle: Some(handle),
+    })
+}
+
 pub struct WebCodecsMediaSink {
     codec_state: RwLock<CachedCodec>,
     cached_idr: Mutex<Option<Bytes>>,
     recovery_cb: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     aac_decoders: Mutex<HashMap<AudioStreamId, AacStreamDecoder>>,
+    microphones: Mutex<HashMap<AudioStreamId, ActiveMicWorker>>,
+    mic_generation: AtomicU64,
     duck_state: Mutex<(bool, u16, u16)>,
     stream_active: AtomicBool,
     has_idr_in_generation: AtomicBool,
@@ -131,8 +595,20 @@ pub struct WebCodecsMediaSink {
     last_frame_bytes: AtomicU64,
     audio_packets_total: AtomicU64,
     audio_desc: RwLock<String>,
+    mic_active_streams: Arc<AtomicU64>,
+    mic_packets_total: Arc<AtomicU64>,
+    mic_source: Arc<RwLock<String>>,
     video_tx: broadcast::Sender<Bytes>,
     audio_tx: broadcast::Sender<Bytes>,
+}
+
+impl Drop for WebCodecsMediaSink {
+    fn drop(&mut self) {
+        let workers: Vec<ActiveMicWorker> = self.microphones.lock().drain().map(|(_, w)| w).collect();
+        for w in workers {
+            w.stop_and_join();
+        }
+    }
 }
 
 impl WebCodecsMediaSink {
@@ -148,6 +624,8 @@ impl WebCodecsMediaSink {
             cached_idr: Mutex::new(None),
             recovery_cb: Mutex::new(None),
             aac_decoders: Mutex::new(HashMap::new()),
+            microphones: Mutex::new(HashMap::new()),
+            mic_generation: AtomicU64::new(1),
             duck_state: Mutex::new((false, 32768, 120)),
             stream_active: AtomicBool::new(false),
             has_idr_in_generation: AtomicBool::new(false),
@@ -157,6 +635,9 @@ impl WebCodecsMediaSink {
             last_frame_bytes: AtomicU64::new(0),
             audio_packets_total: AtomicU64::new(0),
             audio_desc: RwLock::new(String::new()),
+            mic_active_streams: Arc::new(AtomicU64::new(0)),
+            mic_packets_total: Arc::new(AtomicU64::new(0)),
+            mic_source: Arc::new(RwLock::new(String::new())),
             video_tx,
             audio_tx,
         })
@@ -229,7 +710,19 @@ impl WebCodecsMediaSink {
         }
     }
 
+    pub fn stop_all_microphones(&self) {
+        let workers: Vec<ActiveMicWorker> = {
+            let mut map = self.microphones.lock();
+            self.mic_generation.fetch_add(1, Ordering::AcqRel);
+            map.drain().map(|(_, w)| w).collect()
+        };
+        for w in workers {
+            w.stop_and_join();
+        }
+    }
+
     pub fn clear_stream(&self) {
+        self.stop_all_microphones();
         self.stream_active.store(false, Ordering::Release);
         self.has_idr_in_generation.store(false, Ordering::Release);
         self.decoder_generation.fetch_add(1, Ordering::AcqRel);
@@ -241,6 +734,7 @@ impl WebCodecsMediaSink {
         };
         self.aac_decoders.lock().clear();
         *self.audio_desc.write() = String::new();
+        *self.mic_source.write() = String::new();
         *self.duck_state.lock() = (false, 32768, 80);
         let _ = self.video_tx.send(codec_pkt);
         let _ = self.audio_tx.send(build_audio_flush_packet(255));
@@ -258,6 +752,9 @@ impl WebCodecsMediaSink {
             has_cached_idr: self.cached_idr.lock().is_some(),
             audio_packets_total: self.audio_packets_total.load(Ordering::Relaxed),
             audio_desc: self.audio_desc.read().clone(),
+            mic_active: self.mic_active_streams.load(Ordering::Acquire) > 0,
+            mic_packets_total: self.mic_packets_total.load(Ordering::Relaxed),
+            mic_source: self.mic_source.read().clone(),
             decoder_generation: self.decoder_generation.load(Ordering::Acquire),
         }
     }
@@ -501,6 +998,46 @@ impl MediaSink for WebCodecsMediaSink {
         let gain_q15 = (f64::from(gain) * 32768.0).round().clamp(0.0, 32768.0) as u16;
         *self.duck_state.lock() = (ducked, gain_q15, ramp_ms);
         let _ = self.audio_tx.send(build_audio_duck_packet(ducked, gain_q15, ramp_ms));
+    }
+
+    fn on_microphone_started(&self, id: &AudioStreamId, config: &MicrophoneConfig, uplink: &MicrophoneUplink) {
+        let (prev, generation) = {
+            let mut map = self.microphones.lock();
+            let generation = self.mic_generation.load(Ordering::Acquire);
+            (map.remove(id), generation)
+        };
+        if let Some(prev) = prev {
+            prev.stop_and_join();
+        }
+        if self.mic_generation.load(Ordering::Acquire) != generation {
+            return;
+        }
+        if let Some(worker) = spawn_mic_uplink_worker(
+            config.clone(),
+            uplink.clone(),
+            self.mic_packets_total.clone(),
+            self.mic_source.clone(),
+            self.mic_active_streams.clone(),
+        ) {
+            let displaced = {
+                let mut map = self.microphones.lock();
+                if self.mic_generation.load(Ordering::Acquire) != generation {
+                    drop(map);
+                    worker.stop_and_join();
+                    return;
+                }
+                map.insert(id.clone(), worker)
+            };
+            if let Some(old) = displaced {
+                old.stop_and_join();
+            }
+        }
+    }
+
+    fn on_microphone_stopped(&self, id: &AudioStreamId) {
+        if let Some(worker) = self.microphones.lock().remove(id) {
+            worker.stop_and_join();
+        }
     }
 }
 
@@ -779,6 +1316,171 @@ pub fn selftest_audio_pipeline() -> Result<(), String> {
     let ramp_ms = u16::from_be_bytes([duck_pkt[6], duck_pkt[7]]);
     if duck_pkt[0] != WS_TAG_AUDIO_CTRL || duck_pkt[1] != AUDIO_CTRL_DUCK || duck_pkt[2] != 1 || !(6000..=7200).contains(&gain_q15) || ramp_ms != 180 {
         return Err(format!("unexpected duck packet: {duck_pkt:?} gain_q15={gain_q15} ramp={ramp_ms}"));
+    }
+
+    // 3. Verify real microphone uplink capture -> S16_LE-to-BE -> ChaCha20-Poly1305 RTP UDP delivery
+    selftest_microphone_uplink()?;
+    Ok(())
+}
+
+fn selftest_microphone_uplink() -> Result<(), String> {
+    use std::net::UdpSocket;
+    use std::os::unix::fs::PermissionsExt;
+    use cars_core::net::{OsNetStack, ScopedAddress};
+
+    let receiver = UdpSocket::bind("127.0.0.1:0").map_err(|e| format!("bind mic test udp: {e}"))?;
+    receiver
+        .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+        .map_err(|e| e.to_string())?;
+    let port = receiver.local_addr().map_err(|e| e.to_string())?.port();
+
+    // Synthetic S16_LE producer script emitting known non-zero 0x1234 samples (LE: 0x34, 0x12)
+    let tmp_script = std::env::temp_dir().join(format!("carplay_fake_arecord_{}.sh", std::process::id()));
+    let script = "#!/bin/sh\nwhile true; do printf '\\064\\022\\064\\022\\064\\022\\064\\022\\064\\022\\064\\022\\064\\022\\064\\022'; done\n";
+    std::fs::write(&tmp_script, script).map_err(|e| format!("write fake arecord: {e}"))?;
+    std::fs::set_permissions(&tmp_script, std::fs::Permissions::from_mode(0o755))
+        .map_err(|e| e.to_string())?;
+
+    let prev_bin = std::env::var("CARPLAY_ARECORD_BIN").ok();
+    let prev_dev = std::env::var("CARPLAY_ALSA_MIC_DEV").ok();
+    unsafe {
+        std::env::set_var("CARPLAY_ARECORD_BIN", &tmp_script);
+        std::env::set_var("CARPLAY_ALSA_MIC_DEV", "plug:speechrec");
+    }
+
+    let key: Vec<u8> = (1u8..=32u8).collect();
+    let cfg = MicrophoneConfig::new("speechRecognition", 16_000, 1, 100, 20, key.clone());
+    let uplink = MicrophoneUplink::new(
+        OsNetStack::shared(),
+        ScopedAddress::unscoped(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        port,
+    );
+    let stream_id = AudioStreamId {
+        stream_type: 100,
+        audio_type: "speechRecognition".to_owned(),
+    };
+
+    let sink = WebCodecsMediaSink::new();
+    sink.on_microphone_started(&stream_id, &cfg, &uplink);
+
+    let mut pkt = [0u8; 2048];
+    let recv_res = receiver.recv(&mut pkt);
+
+    sink.on_microphone_stopped(&stream_id);
+    let _ = std::fs::remove_file(&tmp_script);
+    unsafe {
+        match prev_bin {
+            Some(v) => std::env::set_var("CARPLAY_ARECORD_BIN", v),
+            None => std::env::remove_var("CARPLAY_ARECORD_BIN"),
+        }
+        match prev_dev {
+            Some(v) => std::env::set_var("CARPLAY_ALSA_MIC_DEV", v),
+            None => std::env::remove_var("CARPLAY_ALSA_MIC_DEV"),
+        }
+    }
+
+    let n = recv_res.map_err(|e| format!("no mic uplink RTP packet received: {e}"))?;
+    let expected_plain_len = cfg.frame_bytes(); // 16000 * 20ms * 2B = 640B
+    let expected_wire_len = MicrophonePacketizer::SEAL_OVERHEAD + expected_plain_len;
+    if n != expected_wire_len {
+        return Err(format!("mic uplink wire len {n} != expected {expected_wire_len}"));
+    }
+    let sealed_end = n - MicrophonePacketizer::NONCE_LEN;
+    let mut nonce = [0u8; 12];
+    nonce[4..].copy_from_slice(&pkt[sealed_end..n]);
+    let plain = cars_crypto::chacha_open(
+        &key,
+        &nonce,
+        &pkt[MicrophonePacketizer::RTP_HEADER_LEN..sealed_end],
+        &pkt[4..MicrophonePacketizer::RTP_HEADER_LEN],
+    )
+    .map_err(|e| format!("mic uplink chacha decrypt failed: {e}"))?;
+    if plain.len() != expected_plain_len || plain[0] != 0x12 || plain[1] != 0x34 {
+        return Err(format!(
+            "mic uplink BE PCM payload mismatch: len={} head={:02x}{:02x}",
+            plain.len(),
+            plain.first().copied().unwrap_or(0),
+            plain.get(1).copied().unwrap_or(0)
+        ));
+    }
+    if sink.stats().mic_active {
+        return Err("mic_active remained true after on_microphone_stopped".to_owned());
+    }
+
+    // 4. Verify Wireless Opus microphone uplink framing (GStreamer pipeline args + UDP -> ChaCha20-Poly1305 RTP)
+    let gst_args = build_gst_opus_args("plug:speechrec", 32_000, 41234);
+    if !gst_args.iter().any(|a| a == "device=plug:speechrec")
+        || !gst_args.iter().any(|a| a == "audio-type=voice")
+        || !gst_args.iter().any(|a| a == "bitrate=32000")
+        || !gst_args.iter().any(|a| a == "frame-size=20")
+        || !gst_args.iter().any(|a| a == "port=41234")
+    {
+        return Err(format!("unexpected gst opus args: {gst_args:?}"));
+    }
+    let opus_rx = UdpSocket::bind("127.0.0.1:0").map_err(|e| format!("bind opus test udp: {e}"))?;
+    opus_rx
+        .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+        .map_err(|e| e.to_string())?;
+    let opus_dest_port = opus_rx.local_addr().map_err(|e| e.to_string())?.port();
+    let opus_key: Vec<u8> = (33u8..=64u8).collect();
+    let mut opus_cfg = MicrophoneConfig::new("speechRecognition", 48_000, 1, 96, 20, opus_key.clone());
+    opus_cfg.codec = AudioCodecKind::Opus;
+    opus_cfg.bitrate = Some(32_000);
+    opus_cfg.opus_clock_rate = 24_000;
+    let opus_uplink = MicrophoneUplink::new(
+        OsNetStack::shared(),
+        ScopedAddress::unscoped(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        opus_dest_port,
+    );
+    let sample_opus_frame: [u8; 10] = [0x78, 0x0b, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+    let mic_pkts = Arc::new(AtomicU64::new(0));
+    let mic_src = Arc::new(RwLock::new(String::new()));
+    let mic_streams = Arc::new(AtomicU64::new(0));
+    let worker = spawn_mic_uplink_worker_inner(
+        opus_cfg,
+        opus_uplink,
+        mic_pkts.clone(),
+        mic_src.clone(),
+        mic_streams.clone(),
+        Some(Box::new(move |local_port| {
+            std::thread::spawn(move || {
+                if let Ok(tx) = UdpSocket::bind("127.0.0.1:0") {
+                    for _ in 0..3 {
+                        let _ = tx.send_to(&sample_opus_frame, (Ipv4Addr::LOCALHOST, local_port));
+                        std::thread::sleep(std::time::Duration::from_millis(15));
+                    }
+                }
+            });
+        })),
+    )
+    .ok_or_else(|| "spawn_mic_uplink_worker_inner returned None for Opus".to_owned())?;
+
+    let mut opus_pkt = [0u8; 512];
+    let on_res = opus_rx.recv(&mut opus_pkt);
+    worker.stop_and_join();
+
+    let on_len = on_res.map_err(|e| format!("no Opus mic uplink RTP packet received: {e}"))?;
+    let expected_opus_wire = MicrophonePacketizer::SEAL_OVERHEAD + sample_opus_frame.len();
+    if on_len != expected_opus_wire {
+        return Err(format!(
+            "Opus mic wire len {on_len} != expected {expected_opus_wire}"
+        ));
+    }
+    let o_sealed_end = on_len - MicrophonePacketizer::NONCE_LEN;
+    let mut o_nonce = [0u8; 12];
+    o_nonce[4..].copy_from_slice(&opus_pkt[o_sealed_end..on_len]);
+    let o_plain = cars_crypto::chacha_open(
+        &opus_key,
+        &o_nonce,
+        &opus_pkt[MicrophonePacketizer::RTP_HEADER_LEN..o_sealed_end],
+        &opus_pkt[4..MicrophonePacketizer::RTP_HEADER_LEN],
+    )
+    .map_err(|e| format!("Opus mic uplink chacha decrypt failed: {e}"))?;
+    if o_plain != sample_opus_frame {
+        return Err(format!("Opus mic payload mismatch: {o_plain:?}"));
+    }
+    if mic_streams.load(Ordering::Acquire) != 0 {
+        return Err("Opus mic_active_streams remained non-zero after stop_and_join".to_owned());
     }
     Ok(())
 }

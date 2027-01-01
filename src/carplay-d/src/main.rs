@@ -1,4 +1,4 @@
-//! PlaidBox Native CarPlay Daemon (`carplay-d` v1.0.21)
+//! PlaidBox Native CarPlay Daemon (`carplay-d` v1.0.22)
 //!
 //! Pure-Rust, zero-dongle, offline-MFi wired USB (`nusb` + `smoltcp` NCM) & wireless
 //! (`zbus` BlueZ + `wlan0` mDNS AirPlay + LAN upstream relay) CarPlay engine for Tesla INFOZ.
@@ -13,13 +13,14 @@ mod mfi_store;
 mod netns;
 mod selftest;
 mod upstream_relay;
+mod window_mgr;
 
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
@@ -81,6 +82,7 @@ use crate::mfi_store::{MfiStatus, MfiStore, QrPortalStatus, UploadMfiPayload};
 use crate::netns::{NetnsStatus, spawn_multi_netns_acceptor};
 use crate::selftest::{LiveSelfTest, run_cli_selftest};
 use crate::upstream_relay::{UpstreamRelay, UpstreamRelayStatus};
+use crate::window_mgr::{WindowManager, is_vehicle_display_sleeping};
 
 pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 const CARPLAY_PORT: u16 = 49530;
@@ -302,6 +304,32 @@ impl CarPlayPrefs {
     }
 }
 
+/// Gate automatic Car SoftAP (`ve-cp0`) / TCU `ToggleSap(true)` bring-up so a fresh install
+/// (where `mode="auto"`, `car_softap_enabled=true`, and `native_bluez_mode=false`) NEVER spins up
+/// a hotspot or hijacks the car's OEM TCU Wi-Fi Hotspot behind the user's back before Wireless
+/// CarPlay Bluetooth is actually enabled or a USB Bluetooth dongle is attached.
+pub(crate) fn should_run_car_softap_given(
+    prefs: &CarPlayPrefs,
+    softap_supported: bool,
+    probe: &TeslaWirelessProbe,
+) -> bool {
+    if !prefs.car_softap_enabled || !softap_supported {
+        return false;
+    }
+    if prefs.mode == "wired" || prefs.mode == "lan_relay" {
+        return false;
+    }
+    prefs.mode == "wireless"
+        || prefs.native_bluez_mode
+        || probe.native_bluez_active
+        || probe.bluez_dbus_ready
+        || !probe.usb_bt_dongles.is_empty()
+}
+
+fn should_run_car_softap(prefs: &CarPlayPrefs, probe: &TeslaWirelessProbe) -> bool {
+    should_run_car_softap_given(prefs, is_softap_supported(), probe)
+}
+
 fn write_file_atomic(path: &Path, data: &[u8]) {
     if let Some(p) = path.parent() {
         let _ = fs::create_dir_all(p);
@@ -390,6 +418,9 @@ fn authorize_and_read_apple_sysfs() -> (bool, HashMap<String, String>) {
 struct ResilientTeslaUsbHost {
     inner: Arc<dyn UsbHost>,
     first_seen: Mutex<HashMap<String, Instant>>,
+    /// Keyed by reset-stable identifier (iPhone serial if available, else USB bus ID without devnum)
+    /// so post-reset devnum increments (`001:004 -> 001:005`) cannot bypass the cooldown/cap.
+    pid_1905_resets: Mutex<HashMap<String, (Option<Instant>, u32)>>,
     on_log: Arc<dyn Fn(String) + Send + Sync>,
 }
 
@@ -399,9 +430,66 @@ impl ResilientTeslaUsbHost {
         Ok(Arc::new(Self {
             inner,
             first_seen: Mutex::new(HashMap::new()),
+            pid_1905_resets: Mutex::new(HashMap::new()),
             on_log,
         }))
     }
+}
+
+/// Sends `USBDEVFS_RESET` (`0x5514`) to an Apple `05ac:1905` (CDC-NCM-only non-CarPlay PID)
+/// device node so iOS cleanly re-enumerates back to standard `05ac:12a8` for CarPlay bring-up.
+fn try_reset_apple_1905_usbfs(bus_dev_key: &str) -> bool {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    const USBDEVFS_RESET: libc::c_ulong = 0x5514;
+
+    let mut targets: Vec<(u32, u32)> = Vec::new();
+    if let Some((b_s, d_s)) = bus_dev_key.split_once(':')
+        && let (Ok(b), Ok(d)) = (b_s.trim().parse::<u32>(), d_s.trim().parse::<u32>())
+    {
+        targets.push((b, d));
+    }
+    if targets.is_empty()
+        && let Ok(rd) = fs::read_dir("/sys/bus/usb/devices")
+    {
+        for entry in rd.flatten() {
+            let fname = entry.file_name().to_string_lossy().to_string();
+            if !fname.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) || fname.contains(':') {
+                continue;
+            }
+            let p = entry.path();
+            if read_sys_attr(&p, "idVendor").eq_ignore_ascii_case("05ac")
+                && read_sys_attr(&p, "idProduct").eq_ignore_ascii_case("1905")
+                && let (Ok(b), Ok(d)) = (
+                    read_sys_attr(&p, "busnum").parse::<u32>(),
+                    read_sys_attr(&p, "devnum").parse::<u32>(),
+                )
+            {
+                targets.push((b, d));
+            }
+        }
+    }
+
+    let mut any_ok = false;
+    for (bus, dev) in targets {
+        let dev_path = format!("/dev/bus/usb/{bus:03}/{dev:03}");
+        let Ok(c_path) = std::ffi::CString::new(dev_path) else {
+            continue;
+        };
+        let fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDWR | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            )
+        };
+        if fd < 0 {
+            continue;
+        }
+        let _guard = unsafe { OwnedFd::from_raw_fd(fd) };
+        if unsafe { libc::ioctl(fd, USBDEVFS_RESET as libc::Ioctl, 0 as libc::c_int) } == 0 {
+            any_ok = true;
+        }
+    }
+    any_ok
 }
 
 impl UsbHost for ResilientTeslaUsbHost {
@@ -412,13 +500,54 @@ impl UsbHost for ResilientTeslaUsbHost {
             if !seen.is_empty() {
                 seen.clear();
             }
+            self.pid_1905_resets.lock().clear();
             return Ok(Vec::new());
         }
         let mut devs = self.inner.devices()?;
 
+        // Auto-recover iPhones trapped in non-CarPlay CDC-NCM PID `05ac:1905` via rate-limited USBDEVFS_RESET
+        // and filter `0x1905` out of `IphoneUsbHost` discovery (it lacks USBMUX/iAP2 and cannot handle 0x52).
+        let now = Instant::now();
+        let pid_1905_items: Vec<(String, String)> = devs
+            .iter()
+            .filter(|d| d.vendor_id == 0x05ac && d.product_id == 0x1905)
+            .map(|d| {
+                let stable_id = d
+                    .serial
+                    .clone()
+                    .or_else(|| serial_map.get(&d.key).cloned())
+                    .unwrap_or_else(|| format!("bus:{}", d.key.split(':').next().unwrap_or(&d.key)));
+                (stable_id, d.key.clone())
+            })
+            .collect();
+        let has_normal_apple = devs
+            .iter()
+            .any(|d| d.vendor_id == 0x05ac && d.product_id != 0x1905);
+        {
+            let mut resets = self.pid_1905_resets.lock();
+            if has_normal_apple && pid_1905_items.is_empty() {
+                resets.clear();
+            }
+            for (stable_id, key) in &pid_1905_items {
+                let entry = resets.entry(stable_id.clone()).or_insert((None, 0));
+                let cooled_down = entry
+                    .0
+                    .is_none_or(|prev| now.saturating_duration_since(prev) >= Duration::from_secs(6));
+                if entry.1 < 2 && cooled_down {
+                    entry.0 = Some(now);
+                    entry.1 += 1;
+                    let attempt = entry.1;
+                    let reset_ok = try_reset_apple_1905_usbfs(key);
+                    (self.on_log)(format!(
+                        "[有线 USB] 检测到 iPhone 处于非 CarPlay NCM 状态 (05ac:1905, {key})，已发送 USB 端口复位 ({attempt}/2, ok={reset_ok}) 切回 CarPlay 握手模式"
+                    ));
+                }
+            }
+        }
+        devs.retain(|d| !(d.vendor_id == 0x05ac && d.product_id == 0x1905));
+
         // Stabilize newly inserted Apple devices (~320ms) so plug-in contact bounce & sysfs serial
         // attributes finish populating before IphoneUsbHost sends 0x52 or compares serials.
-        let now = Instant::now();
         let apple_keys: Vec<String> = devs
             .iter()
             .filter(|d| d.vendor_id == 0x05ac)
@@ -596,10 +725,10 @@ impl UsbDeviceHandle for ResilientTeslaUsbDevice {
         length: usize,
         timeout_millis: u64,
     ) -> Result<Vec<u8>, UsbError> {
-        // Apple CarPlay USB role-switch request: 0xc0, 0x52, wValue=0, wIndex=4 (CarPlay) or 3 (CDC-NCM fallback).
+        // Apple CarPlay USB role-switch request: 0xc0, 0x52, wValue=0, wIndex=4 (CarPlay).
         // Retry cadence, cancellation, and re-enumeration detection are owned by `IphoneUsbHost` in `host.rs`;
         // here we only normalize zero-length success and surface immediate detach as `DeviceUnavailable`.
-        if request_type == 0xc0 && request == 0x52 && (index == 0x0004 || index == 0x0003) {
+        if request_type == 0xc0 && request == 0x52 && index == 0x0004 {
             let key = self.inner.info().key;
             let req_to = timeout_millis.max(1_500);
             match self.inner.control_in(request_type, request, value, index, length, req_to) {
@@ -712,6 +841,7 @@ struct StatusResponse {
     usb_diagnosis_zh: String,
     lockdown_paired: bool,
     lockdown_records: usize,
+    window_maximized: Option<bool>,
     paired_phones: Vec<ManagedPhoneInfo>,
     bt_pairing_prompt: Option<BtPairingPromptInfo>,
     logs: Vec<String>,
@@ -783,7 +913,125 @@ impl RunningSupervisors {
 }
 
 pub(crate) fn is_wired_bringup_phase(code: &str) -> bool {
-    matches!(code, "LOCKDOWN_TRUST" | "IPHONE_LOCKED" | "IAP2_MFI_AUTH")
+    matches!(
+        code,
+        "LOCKDOWN_TRUST" | "IPHONE_LOCKED" | "IAP2_MFI_AUTH" | "WIRED_START_TIMEOUT" | "IAP2_MFI_REJECTED"
+    )
+}
+
+/// Tracks wired USB bring-up diagnostics so genuine Lockdown `PasswordProtected` lock-screen
+/// errors are distinguished from AirPlay start-session watchdog timeouts (`WIRED_START_TIMEOUT`)
+/// and iAP2 MFi `0xAA01 -> 0xAA02` certificate rejections (`IAP2_MFI_REJECTED`).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct WiredHandshakeTracker {
+    saw_password_protected: bool,
+    sent_mfi_0xaa01: bool,
+    rx_mfi_0xaa02: bool,
+    saw_mfi_auth_error: bool,
+    saw_start_watchdog_timeout: bool,
+}
+
+impl WiredHandshakeTracker {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub(crate) fn observe_log(&mut self, message: &str) {
+        let m = message.to_ascii_lowercase();
+        if m.contains("wired opening iphone usb data paths") {
+            self.reset();
+            return;
+        }
+        if m.contains("wired iap2 csm channel opened") {
+            self.saw_password_protected = false;
+            self.sent_mfi_0xaa01 = false;
+            self.rx_mfi_0xaa02 = false;
+            self.saw_mfi_auth_error = false;
+            self.saw_start_watchdog_timeout = false;
+            return;
+        }
+        if m.contains("passwordprotected") || m.contains("password protected") {
+            self.saw_password_protected = true;
+        }
+        if m.contains("tx=0xaa01") {
+            self.sent_mfi_0xaa01 = true;
+        }
+        if m.contains("rx=0xaa02") {
+            self.rx_mfi_0xaa02 = true;
+        }
+        if m.contains("authenticationfailed") || m.contains("timed out waiting for iap2 mfi") {
+            self.saw_mfi_auth_error = true;
+        }
+        if m.contains("wired start: no airplay connection") || m.contains("wired start: no airplay session") {
+            self.saw_start_watchdog_timeout = true;
+        }
+    }
+
+    pub(crate) fn classify_wired_status(&mut self, status: &LinkStatus) -> (&'static str, String) {
+        match status {
+            LinkStatus::Locked { .. } => {
+                if self.saw_password_protected && !self.saw_start_watchdog_timeout {
+                    (
+                        "IPHONE_LOCKED",
+                        "iPhone 已锁屏，请解锁手机以启动 CarPlay".to_owned(),
+                    )
+                } else if self.sent_mfi_0xaa01 && !self.rx_mfi_0xaa02 {
+                    (
+                        "IAP2_MFI_REJECTED",
+                        "iPhone 未接受当前 MFi 证书（发送 0xAA01 后未返回 0xAA02 质询），请检查或更换离线 MFi 证书"
+                            .to_owned(),
+                    )
+                } else {
+                    (
+                        "WIRED_START_TIMEOUT",
+                        "有线 CarPlay 启动超时（USB NCM 数据通道未收到 iPhone AirPlay 回连），请确认手机未限制 CarPlay 或点击重置恢复"
+                            .to_owned(),
+                    )
+                }
+            }
+            LinkStatus::Failed { message, .. } => {
+                let m = message.to_ascii_lowercase();
+                let mfi_stuck = self.sent_mfi_0xaa01
+                    && !self.rx_mfi_0xaa02
+                    && (m.contains("control ended")
+                        || m.contains("control channel closed")
+                        || m.contains("timed out"));
+                if self.saw_mfi_auth_error
+                    || m.contains("authenticationfailed")
+                    || m.contains("iap2 mfi")
+                    || mfi_stuck
+                {
+                    self.sent_mfi_0xaa01 = false;
+                    self.saw_mfi_auth_error = false;
+                    (
+                        "IAP2_MFI_REJECTED",
+                        "MFi 证书鉴权失败或握手超时（0xAA01 -> 0xAA02 未通过），请确认离线 MFi 证书有效或更换数据线重试"
+                            .to_owned(),
+                    )
+                } else if self.saw_start_watchdog_timeout
+                    || m.contains("did not open carplay over usb in time")
+                {
+                    self.saw_start_watchdog_timeout = false;
+                    (
+                        "WIRED_START_TIMEOUT",
+                        "有线 CarPlay 会话建立超时，正在自动重试（也可点击下方重置 USB 供电或信任）".to_owned(),
+                    )
+                } else {
+                    translate_link_status("有线", status)
+                }
+            }
+            LinkStatus::Pairing | LinkStatus::Starting => {
+                self.saw_start_watchdog_timeout = false;
+                self.saw_mfi_auth_error = false;
+                translate_link_status("有线", status)
+            }
+            _ => translate_link_status("有线", status),
+        }
+    }
 }
 
 pub(crate) fn is_wireless_active_phase(code: &str) -> bool {
@@ -1072,6 +1320,12 @@ struct AppState {
     last_wlan_ip: Mutex<Option<String>>,
     night_mode: AtomicBool,
     wireless_toggling: AtomicBool,
+    rt_handle: tokio::runtime::Handle,
+    hfp_op_lock: Mutex<()>,
+    hfp_generation: AtomicU64,
+    hfp_released_profiles: Mutex<Vec<(String, String)>>,
+    wired_tracker: Mutex<WiredHandshakeTracker>,
+    window_mgr: Arc<WindowManager>,
 }
 
 struct WirelessToggleGuard(Arc<AppState>);
@@ -1105,19 +1359,83 @@ impl AppState {
         self.phase_state.write().set_direct(code, zh);
     }
 
+    fn release_hfp_for_carplay_audio(self: &Arc<Self>) {
+        if self.prefs.read().tesla_bt_audio_bypass {
+            return;
+        }
+        let generation = self.hfp_generation.load(Ordering::Acquire);
+        let st_bg = self.clone();
+        std::thread::spawn(move || {
+            let _op = st_bg.hfp_op_lock.lock();
+            if st_bg.hfp_generation.load(Ordering::Acquire) != generation
+                || st_bg.prefs.read().tesla_bt_audio_bypass
+                || st_bg.phase_state.read().connected_transport() == "none"
+            {
+                return;
+            }
+            let newly = crate::bt_tesla::release_connected_hfp_profiles_sync(&st_bg.rt_handle);
+            if newly.is_empty() {
+                return;
+            }
+            // Re-check after D-Bus I/O: if CarPlay disconnected/restarted/switched to bypass
+            // while DisconnectProfile was in flight, immediately restore HFP instead of leaking it!
+            if st_bg.hfp_generation.load(Ordering::Acquire) != generation
+                || st_bg.prefs.read().tesla_bt_audio_bypass
+                || st_bg.phase_state.read().connected_transport() == "none"
+            {
+                crate::bt_tesla::restore_hfp_profiles_sync(&st_bg.rt_handle, &newly);
+                return;
+            }
+            let mut held = st_bg.hfp_released_profiles.lock();
+            for p in newly {
+                if !held.contains(&p) {
+                    held.push(p);
+                }
+            }
+            st_bg.log("[音频路由] 已临时释放蓝牙 HFP 通话音频占道，麦克风由车机阵列接管");
+        });
+    }
+
+    fn restore_hfp_after_carplay(self: &Arc<Self>, sync_now: bool) {
+        self.hfp_generation.fetch_add(1, Ordering::AcqRel);
+        if sync_now {
+            let _op = self.hfp_op_lock.lock();
+            let entries: Vec<(String, String)> = {
+                let mut held = self.hfp_released_profiles.lock();
+                std::mem::take(&mut *held)
+            };
+            if !entries.is_empty() {
+                crate::bt_tesla::restore_hfp_profiles_sync(&self.rt_handle, &entries);
+            }
+        } else {
+            let st_bg = self.clone();
+            std::thread::spawn(move || {
+                let _op = st_bg.hfp_op_lock.lock();
+                let entries: Vec<(String, String)> = {
+                    let mut held = st_bg.hfp_released_profiles.lock();
+                    std::mem::take(&mut *held)
+                };
+                if !entries.is_empty() {
+                    crate::bt_tesla::restore_hfp_profiles_sync(&st_bg.rt_handle, &entries);
+                }
+            });
+        }
+    }
+
     fn build_session_config(&self) -> SessionConfig {
         let p = self.prefs.read().clone();
         let w = (p.width.clamp(800, 2560) & !1) as i32;
         let h = (p.height.clamp(480, 1600) & !1) as i32;
         let mm_w = p.width_mm.clamp(120, 420) as i32;
         let mm_h = ((mm_w as f64) * (h as f64) / (w as f64)).round().max(80.0) as i32;
-        let ap_st = self.car_ap.status();
-        let wifi = if p.car_softap_enabled && ap_st.active && !p.car_softap_ssid.trim().is_empty() {
+        let wifi = if p.car_softap_enabled
+            && let Some((ap_ssid, ap_pass, ap_iface, _ap_ip)) = self.car_ap.active_wireless_config()
+        {
             Some(WifiConfig {
-                ssid: p.car_softap_ssid.trim().to_owned(),
-                passphrase: p.car_softap_passphrase.clone(),
+                ssid: ap_ssid,
+                passphrase: ap_pass,
                 security: Iap2WirelessSecurity::WpaWpa2,
-                interface: Some(CAR_AP_IFACE.to_owned()),
+                interface: Some(ap_iface),
             })
         } else {
             let probe = probe_tesla_wireless();
@@ -1199,6 +1517,8 @@ impl AppState {
         }
         *self.active_link.write() = None;
         self.phase_state.write().reset_for_restart();
+        self.wired_tracker.lock().reset();
+        self.restore_hfp_after_carplay(false);
         self.sink.clear_stream();
         set_wireless_firewall(false);
 
@@ -1222,8 +1542,8 @@ impl AppState {
         }
 
         let Some(mfi_auth) = self.mfi.authenticator() else {
-            self.set_phase("WAIT_MFI", "尚未导入离线 MFi 证书（identity.pk8 + certificate.p7b）");
-            self.log("MFi 离线证书未就绪，引擎待机中（支持一键扫描 U 盘或手机扫码导入）");
+            self.set_phase("WAIT_MFI", "未检测到板载硬件 MFi 芯片，请导入离线 MFi 证书");
+            self.log("未检测到板载硬件 MFi 芯片且离线证书未就绪，引擎待机中（支持扫描 U 盘或手机扫码导入）");
             return;
         };
 
@@ -1270,7 +1590,7 @@ impl AppState {
                     let st_weak = Arc::downgrade(self);
                     wb.set_on_status(Arc::new(move |status| {
                         if let Some(st) = st_weak.upgrade() {
-                            let (code, zh) = translate_link_status("有线", &status);
+                            let (code, zh) = st.wired_tracker.lock().classify_wired_status(&status);
                             let apple_present = has_apple_usb_in_sysfs();
                             st.phase_state.write().on_wired_status(code, &zh, apple_present);
                             st.log(format!("[有线 USB] {zh}"));
@@ -1288,7 +1608,9 @@ impl AppState {
                                     "车机原生音响直出"
                                 };
                                 let zh = format!("有线 USB CarPlay 60fps 投屏中（{audio_zh}）");
+                                st.wired_tracker.lock().reset();
                                 st.phase_state.write().set_transport_streaming("wired_usb", &zh);
+                                st.release_hfp_for_carplay_audio();
                                 st.log("[有线 USB] CarPlay 会话已上线");
                             } else if st.phase_state.write().clear_transport(
                                 "wired_usb",
@@ -1297,6 +1619,7 @@ impl AppState {
                             ) {
                                 *st.active_link.write() = None;
                                 st.sink.clear_stream();
+                                st.restore_hfp_after_carplay(false);
                                 st.log("[有线 USB] CarPlay 会话已断开，等待重新连接");
                             }
                         }
@@ -1414,6 +1737,7 @@ impl AppState {
                         };
                         let zh = format!("无线同网 CarPlay 60fps 投屏中（{audio_zh}）");
                         st.phase_state.write().set_transport_streaming("wireless_lan", &zh);
+                        st.release_hfp_for_carplay_audio();
                         st.log("[无线同网] CarPlay 会话已上线");
                     } else if st.phase_state.write().clear_transport(
                         "wireless_lan",
@@ -1422,6 +1746,7 @@ impl AppState {
                     ) {
                         *st.active_link.write() = None;
                         st.sink.clear_stream();
+                        st.restore_hfp_after_carplay(false);
                         st.log("[无线同网] CarPlay 会话已断开");
                     }
                 }
@@ -1530,8 +1855,9 @@ impl AppState {
             let probe = probe_tesla_wireless();
             *self.last_wlan_ip.lock() = probe.wlan_ip.clone();
 
-            // Bring up Car-Hosted 5GHz SoftAP (`ve-cp0`) when enabled & supported on QCA6595
-            if prefs.car_softap_enabled && is_softap_supported() {
+            // Bring up Car-Hosted 5GHz SoftAP (`ve-cp0`) or TCU OEM Hotspot ONLY when Wireless
+            // CarPlay Bluetooth is actually enabled/present (never hijack hotspot on fresh install).
+            if should_run_car_softap(prefs, &probe) {
                 let was_active = self.car_ap.status().active;
                 match self
                     .car_ap
@@ -1549,6 +1875,8 @@ impl AppState {
                         self.log(format!("[车载热点] 启动失败（已自动回退车机 Wi-Fi 路径）: {e}"));
                     }
                 }
+            } else if self.car_ap.status().active {
+                self.car_ap.stop();
             }
 
             let car_ap_st = self.car_ap.status();
@@ -1592,8 +1920,9 @@ impl AppState {
                     carplay,
                     WIRELESS_RETRY_MS,
                     Arc::new(move || {
-                        let mdns = if car_ap_mgr.status().active {
-                            TeslaSharedMdns::open_raw_on_iface(CAR_AP_IFACE)
+                        let ap_now = car_ap_mgr.status();
+                        let mdns = if ap_now.active && !ap_now.iface.is_empty() {
+                            TeslaSharedMdns::open_raw_on_iface(&ap_now.iface)
                         } else {
                             TeslaSharedMdns::open()?
                         };
@@ -1653,6 +1982,7 @@ impl AppState {
                             };
                             let zh = format!("无线 CarPlay 60fps 投屏中（{audio_zh}）");
                             st.phase_state.write().set_transport_streaming("wireless", &zh);
+                            st.release_hfp_for_carplay_audio();
                             st.log("[无线 CarPlay] 无线会话已上线");
                         } else if st.phase_state.write().clear_transport(
                             "wireless",
@@ -1661,6 +1991,7 @@ impl AppState {
                         ) {
                             *st.active_link.write() = None;
                             st.sink.clear_stream();
+                            st.restore_hfp_after_carplay(false);
                             st.log("[无线 CarPlay] 无线会话已断开");
                         }
                     }
@@ -1719,7 +2050,14 @@ impl AppState {
                 self.log("[无线 CarPlay] BlueZ 蓝牙已就绪，等待车载专网或共享 Wi-Fi 上线...");
             } else if want_lan_fallback {
                 let (bind_iface, bind_ip): (Option<&str>, Option<IpAddr>) = if car_ap_st.active {
-                    (Some(CAR_AP_IFACE), Some(IpAddr::V4(CAR_AP_IPV4)))
+                    (
+                        Some(car_ap_st.iface.as_str()),
+                        car_ap_st
+                            .ipv4
+                            .parse::<IpAddr>()
+                            .ok()
+                            .or(Some(IpAddr::V4(CAR_AP_IPV4))),
+                    )
                 } else {
                     (
                         probe.wlan_iface.as_deref(),
@@ -1727,7 +2065,11 @@ impl AppState {
                     )
                 };
                 if let Some(wlan_ip) = bind_ip {
-                    let force_raw = if car_ap_st.active { Some(CAR_AP_IFACE) } else { None };
+                    let force_raw = if car_ap_st.active && !car_ap_st.iface.is_empty() {
+                        Some(car_ap_st.iface.as_str())
+                    } else {
+                        None
+                    };
                     let _ = self.start_lan_airplay_companion(
                         sup,
                         &cfg,
@@ -1805,7 +2147,9 @@ impl WirelessHotspotManager for TeslaHotspotManager {
                 info.band_label = ap.band;
             }
             info.backend = WirelessHotspotBackend::LocalOnlyHotspot;
-            info.interface_name = Some(CAR_AP_IFACE.to_owned());
+            if !ap.iface.is_empty() {
+                info.interface_name = Some(ap.iface);
+            }
         }
         Ok(info)
     }
@@ -1919,6 +2263,15 @@ impl WirelessParts for TeslaWirelessParts {
                     );
                 }
                 return to_duplex_stream(link, self.log.clone()).map_err(SessionError::Io);
+            }
+
+            // PlaidBox#9 sleep-quietness guard: while display backlight is off or S3 suspend is active,
+            // do NOT poll BlueZ D-Bus, spawn /usr/bin/bt-type, or dial outbound RFCOMM.
+            if is_vehicle_display_sleeping() || is_s3_suspend_in_progress() {
+                self.bt.wait_for_activity(Duration::from_millis(2_000), &|| {
+                    self.stack_abort.load(Ordering::Acquire)
+                });
+                continue;
             }
 
             if let Ok(paired) = self.bt.paired_devices() {
@@ -2070,7 +2423,7 @@ fn set_wireless_firewall(open: bool) {
         if bin == "ip6tables" && !std::path::Path::new("/proc/net/ip6_tables_names").exists() {
             continue;
         }
-        for iface_pat in ["wlan+", "ve-cp+"] {
+        for iface_pat in ["wlan+", "ve-cp+", "eth0.22"] {
             for _ in 0..4 {
                 if !run_fw_cmd_quiet(bin, &["-D", "INPUT", "-i", iface_pat, "-j", "CARPLAY_WLAN_IN"]) {
                     break;
@@ -2103,7 +2456,7 @@ fn set_wireless_firewall(open: bool) {
                 bin,
                 &["-A", "CARPLAY_WLAN_IN", "-p", "udp", "--dport", "32768:65535", "-j", "ACCEPT"],
             );
-            for iface_pat in ["wlan+", "ve-cp+"] {
+            for iface_pat in ["wlan+", "ve-cp+", "eth0.22"] {
                 let _ = run_fw_cmd_quiet(bin, &["-I", "INPUT", "1", "-i", iface_pat, "-j", "CARPLAY_WLAN_IN"]);
             }
         }
@@ -2331,6 +2684,14 @@ pub(crate) fn format_apple_usb_diagnosis(
         format!(
             "已检测到 iPhone ({vid_pid}, {product}, {speed})：手机已信任，正在执行 iAP2 与离线 MFi 加密握手并拉起 CarPlay 画面，请勿拔线..."
         )
+    } else if phase == "IAP2_MFI_REJECTED" {
+        format!(
+            "已检测到 iPhone ({vid_pid}, {product}, {speed})：MFi 证书鉴权未通过（发送 0xAA01 后未收到 0xAA02 质询），请确认离线 MFi 证书有效或更换数据线重试。"
+        )
+    } else if phase == "WIRED_START_TIMEOUT" {
+        format!(
+            "已检测到 iPhone ({vid_pid}, {product}, {speed})：手机已解锁并通过信任，但 USB NCM 通道未收到 AirPlay 回连；请确认未禁用 CarPlay 或点击「重置手套箱 USB 供电」。"
+        )
     } else if lockdown_paired {
         format!(
             "已检测到 iPhone ({vid_pid}, {product}, {speed}) · 手机信任记录已就绪：当前状态 — {phase_zh}（若长期停留在等待状态，可点击「重置手机信任」或「重置手套箱 USB 供电」）。"
@@ -2547,7 +2908,11 @@ impl AirPlaySessionListener for DaemonAirPlayListener {
                 "车机原生音响直出"
             };
             let zh = format!("CarPlay 60fps 加密画面投屏中（{audio_zh}）");
+            if self.transport == "wired_usb" {
+                st.wired_tracker.lock().reset();
+            }
             st.phase_state.write().set_transport_streaming(self.transport, &zh);
+            st.release_hfp_for_carplay_audio();
         }
     }
 
@@ -2564,18 +2929,25 @@ impl AirPlaySessionListener for DaemonAirPlayListener {
             if st.phase_state.write().clear_transport(self.transport, fb_code, fb_zh) {
                 *st.active_link.write() = None;
                 st.sink.clear_stream();
+                st.restore_hfp_after_carplay(false);
             }
         }
     }
 
     fn on_debug_log(&self, message: &str) {
         if let Some(st) = self.state.upgrade() {
+            if self.transport == "wired_usb" {
+                st.wired_tracker.lock().observe_log(message);
+            }
             st.log(format!("[{}] {message}", self.transport));
         }
     }
 
     fn on_transport_error(&self, message: &str) {
         if let Some(st) = self.state.upgrade() {
+            if self.transport == "wired_usb" {
+                st.wired_tracker.lock().observe_log(message);
+            }
             st.log(format!("[{} 错误] {message}", self.transport));
         }
     }
@@ -2764,6 +3136,7 @@ async fn api_status(
     State(st): State<Arc<AppState>>,
     Query(q): Query<StatusQuery>,
 ) -> Json<StatusResponse> {
+    st.window_mgr.touch_ui_poll();
     let ui_waiting = q.ui_waiting == Some(1);
     let st_bg = st.clone();
     let (
@@ -2926,10 +3299,51 @@ async fn api_status(
         usb_diagnosis_zh,
         lockdown_paired,
         lockdown_records,
+        window_maximized: st.window_mgr.cached_maximized(),
         paired_phones,
         bt_pairing_prompt,
         logs: logs_redacted,
     })
+}
+
+#[derive(Deserialize, Default)]
+struct WindowFullscreenReq {
+    #[serde(default)]
+    maximize: Option<bool>,
+}
+
+async fn api_window_fullscreen(
+    State(st): State<Arc<AppState>>,
+    req: Option<Json<WindowFullscreenReq>>,
+) -> impl IntoResponse {
+    let target = req
+        .and_then(|j| j.0.maximize)
+        .unwrap_or_else(|| !st.window_mgr.cached_maximized().unwrap_or(false));
+    match st.window_mgr.set_maximized(target).await {
+        Ok(()) => {
+            st.log(if target {
+                "[窗口管理] 已通过 CenterDisplayDbus 切换 CarPlay 至全屏模式"
+            } else {
+                "[窗口管理] 已通过 CenterDisplayDbus 切换 CarPlay 至卡片窗口模式"
+            });
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "window_maximized": target,
+                    "message": if target { "已切换全屏显示" } else { "已切换卡片窗口" }
+                })),
+            )
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "window_maximized": st.window_mgr.cached_maximized(),
+                "error": e
+            })),
+        ),
+    }
 }
 
 pub(crate) fn redact_diag_line(line: &str) -> String {
@@ -2949,6 +3363,8 @@ pub(crate) fn redact_diag_line(line: &str) -> String {
                 b"car_softap_passphrase".as_slice(),
                 b"wifi_passphrase".as_slice(),
                 b"passphrase".as_slice(),
+                b"sap_pwd".as_slice(),
+                b"sappwd".as_slice(),
                 b"psk".as_slice(),
             ]
             .into_iter()
@@ -3218,9 +3634,32 @@ async fn api_mfi_status(State(st): State<Arc<AppState>>) -> Json<serde_json::Val
 
 async fn api_mfi_scan_usb(State(st): State<Arc<AppState>>) -> impl IntoResponse {
     let st_bg = st.clone();
-    match tokio::task::spawn_blocking(move || st_bg.mfi.scan_usb_and_import()).await {
+    match tokio::task::spawn_blocking(move || match st_bg.mfi.scan_usb_and_import() {
+        Ok(res) => Ok(res),
+        Err(usb_err) => {
+            // Opportunistically retry onboard hardware MFi once if cold-boot I2C probe missed
+            if !st_bg.mfi.status().ready
+                && let Ok(hw_mfi) = st_bg.mfi.activate_hardware_mfi()
+            {
+                return Ok(("hardware_i2c".to_owned(), hw_mfi));
+            }
+            Err(usb_err)
+        }
+    })
+    .await
+    {
         Ok(Ok((src, mfi))) => {
-            st.log(format!("已从 U 盘 ({src}) 自动导入并验签 MFi 证书 ({})", mfi.key_type));
+            if src == "hardware_i2c" {
+                st.log(format!(
+                    "已自动探测并启用原车板载硬件 MFi 协处理器 ({})",
+                    mfi.key_type
+                ));
+            } else {
+                st.log(format!(
+                    "已从 U 盘 ({src}) 自动导入并验签 MFi 证书 ({})",
+                    mfi.key_type
+                ));
+            }
             (StatusCode::OK, Json(serde_json::json!({"ok": true, "source": src, "mfi": mfi})))
         }
         Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({"ok": false, "error": e}))),
@@ -3282,6 +3721,21 @@ async fn api_mfi_import_paths(State(st): State<Arc<AppState>>, Json(req): Json<I
 #[derive(Deserialize)]
 struct QrToggleReq {
     enable: bool,
+}
+
+async fn api_mfi_use_hardware(State(st): State<Arc<AppState>>) -> impl IntoResponse {
+    let st_bg = st.clone();
+    match tokio::task::spawn_blocking(move || st_bg.mfi.activate_hardware_mfi()).await {
+        Ok(Ok(mfi)) => {
+            st.log(format!(
+                "已启用并验签原车板载硬件 MFi 协处理器 ({}, cert={}B)",
+                mfi.key_type, mfi.cert_bytes
+            ));
+            (StatusCode::OK, Json(serde_json::json!({"ok": true, "mfi": mfi})))
+        }
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({"ok": false, "error": e}))),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"ok": false, "error": e.to_string()}))),
+    }
 }
 
 async fn api_mfi_qr_portal(State(st): State<Arc<AppState>>, Json(req): Json<QrToggleReq>) -> impl IntoResponse {
@@ -3354,6 +3808,9 @@ async fn api_prefs_update(State(st): State<Arc<AppState>>, Json(mut new_prefs): 
             public_prefs.wireless_net_mode,
             public_prefs.car_softap_enabled
         ));
+        if public_prefs.tesla_bt_audio_bypass {
+            st_bg.restore_hfp_after_carplay(false);
+        }
         if need_restart {
             st_bg.restart_supervisors();
         }
@@ -3798,9 +4255,15 @@ async fn api_wireless_toggle(
                 p.save(&st_bg.prefs_path);
                 (want_ap, p.car_softap_ssid.clone(), p.car_softap_passphrase.clone())
             };
+            let probe_pre = probe_tesla_wireless();
+            let has_any_bt = probe_pre.native_bluez_supported
+                || probe_pre.bluez_dbus_ready
+                || !probe_pre.usb_bt_dongles.is_empty();
             let mut ap_note = String::new();
             if use_car_ap {
-                if is_softap_supported() {
+                if !has_any_bt {
+                    st_bg.car_ap.stop();
+                } else if is_softap_supported() {
                     match st_bg.car_ap.ensure_started(&ssid, &passphrase) {
                         Ok(ap_st) => {
                             ap_note = format!("车载 {} 专网「{}」已开启", ap_st.band, ap_st.ssid);
@@ -3867,6 +4330,9 @@ async fn api_wireless_toggle(
                 let _ = ensure_isolated_bluez(None);
             }
             let post_probe = probe_tesla_wireless();
+            if post_probe.bluez_dbus_ready {
+                let _ = st_bg.bt.start_discoverable_window_sync(Duration::from_secs(180));
+            }
             st_bg.refresh_wireless_or_all();
             write_heartbeat_and_statusbar(&st_bg);
             let msg = if !post_probe.bluez_dbus_ready && post_probe.usb_bt_dongles.is_empty() {
@@ -4646,10 +5112,15 @@ async fn async_main() {
     let prefs_path = data_dir.join("prefs.json");
     let prefs = CarPlayPrefs::load(&prefs_path);
     let mfi = MfiStore::new(data_dir.join("offline-mfi"));
-
-    // Auto-scan USB drives at startup if no MFi identity is imported yet
-    if !mfi.status().ready {
-        let _ = mfi.scan_usb_and_import();
+    let startup_mfi = mfi.status();
+    if startup_mfi.ready {
+        tracing::info!(
+            "[carplay-d] MFi ready: source={} key_type={} cert_bytes={} sha256={}",
+            startup_mfi.source,
+            startup_mfi.key_type,
+            startup_mfi.cert_bytes,
+            startup_mfi.cert_sha256
+        );
     }
 
     let identity = load_or_create_airplay_identity(&data_dir.join("airplay_identity.json"));
@@ -4708,7 +5179,32 @@ async fn async_main() {
         last_wlan_ip: Mutex::new(None),
         night_mode: AtomicBool::new(true),
         wireless_toggling: AtomicBool::new(false),
+        rt_handle: tokio::runtime::Handle::current(),
+        hfp_op_lock: Mutex::new(()),
+        hfp_generation: AtomicU64::new(1),
+        hfp_released_profiles: Mutex::new(Vec::new()),
+        wired_tracker: Mutex::new(WiredHandshakeTracker::new()),
+        window_mgr: WindowManager::new(),
     });
+
+    // Spawn sleep-aware QtCar CenterDisplay voice/window fullscreen recovery watcher (#23)
+    {
+        let st_win_active = Arc::downgrade(&state);
+        let st_win_log = Arc::downgrade(&state);
+        state.window_mgr.spawn_watcher(
+            tokio::runtime::Handle::current(),
+            Arc::new(move || {
+                st_win_active.upgrade().is_some_and(|s| {
+                    s.sink.is_stream_active() || s.phase_state.read().connected_transport() != "none"
+                })
+            }),
+            Arc::new(move |msg| {
+                if let Some(s) = st_win_log.upgrade() {
+                    s.log(msg);
+                }
+            }),
+        );
+    }
 
     // Hot-reload supervisors whenever MFi certificates are imported/updated
     let st_weak = Arc::downgrade(&state);
@@ -4722,6 +5218,50 @@ async fn async_main() {
         "PlaidBox carplay-d v{VERSION} 启动 (pid={} port=:{CARPLAY_PORT})",
         std::process::id()
     ));
+    // Write initial heartbeat/statusbar and bind :49530 IMMEDIATELY before any slow BT/USB/SoftAP
+    // bring-up so newly installed or freshly booted WebApp clients connect in <50ms without ECONNREFUSED.
+    write_heartbeat_and_statusbar(&state);
+
+    let app = Router::new()
+        .route("/ws", get(ws_handler))
+        .route("/api/status", get(api_status))
+        .route("/api/diag", get(api_diag))
+        .route("/api/usb/recover", post(api_usb_recover))
+        .route("/api/mfi/status", get(api_mfi_status))
+        .route("/api/mfi/scan-usb", post(api_mfi_scan_usb))
+        .route("/api/mfi/upload", post(api_mfi_upload))
+        .route("/api/mfi/fs-list", get(api_mfi_fs_list))
+        .route("/api/mfi/import-paths", post(api_mfi_import_paths))
+        .route("/api/mfi/use-hardware", post(api_mfi_use_hardware))
+        .route("/api/mfi/qr-portal", post(api_mfi_qr_portal))
+        .route("/api/prefs", post(api_prefs_update))
+        .route("/api/control", post(api_control))
+        .route("/api/selftest/start", post(api_selftest_start))
+        .route("/api/selftest/stop", post(api_selftest_stop))
+        .route("/api/bt/status", get(api_bt_status))
+        .route("/api/bt/enable", post(api_bt_enable))
+        .route("/api/bt/native-mode", post(api_bt_native_mode))
+        .route("/api/wifi/channel", post(api_wifi_channel))
+        .route("/api/wifi/softap", post(api_wifi_softap))
+        .route("/api/wireless/toggle", post(api_wireless_toggle))
+        .route("/api/bt/scan", post(api_bt_scan))
+        .route("/api/bt/pair", post(api_bt_pair))
+        .route("/api/bt/connect", post(api_bt_connect))
+        .route("/api/bt/disconnect", post(api_bt_disconnect))
+        .route("/api/bt/forget", post(api_bt_forget))
+        .route("/api/bt/discover", post(api_bt_discover))
+        .route("/api/bt/pair-confirm", post(api_bt_pair_confirm))
+        .route("/api/bt/restore-oem", post(api_bt_restore_oem))
+        .route("/api/window/fullscreen", post(api_window_fullscreen))
+        .layer(axum::middleware::from_fn(cors_middleware))
+        .with_state(state.clone());
+
+    let (tx, rx) = mpsc::channel(256);
+    if let Err(e) = spawn_multi_netns_acceptor(CARPLAY_PORT, tx, netns_status) {
+        eprintln!("[carplay-d] FATAL bind 127.0.0.1:{CARPLAY_PORT}: {e}");
+        std::process::exit(1);
+    }
+
     // Ensure glovebox USB port is powered on at startup (non-blocking)
     std::thread::spawn(|| {
         if Path::new("/var/etc/usb_power_disabled").exists() {
@@ -4732,34 +5272,72 @@ async fn async_main() {
             let _ = run_usb_power_bounded("boost", Duration::from_secs(2));
         }
     });
-    // Restore user's native BlueZ zero-dongle mode after reboot if persisted in prefs.json
-    if state.prefs.read().native_bluez_mode {
-        let probe_boot = tokio::task::spawn_blocking(probe_tesla_wireless).await.ok();
-        if probe_boot.as_ref().is_some_and(|p| {
-            p.native_bluez_supported
-                && (!p.native_bluez_active || !p.bluez_dbus_ready || !p.bluez_adapter_powered)
-        }) {
-            state.log("[原车蓝牙] 检测到已开启「原车蓝牙零外设无线模式」，启动时自动恢复内置 BlueZ...");
-            match tokio::task::spawn_blocking(|| set_native_bluez_mode(true)).await {
-                Ok(Ok(msg)) => state.log(format!("[原车蓝牙] {msg}")),
-                Ok(Err(e)) => state.log(format!("[原车蓝牙] 自动恢复失败: {e}")),
-                Err(e) => state.log(format!("[原车蓝牙] 自动恢复异常: {e}")),
-            }
-        } else if probe_boot.as_ref().is_some_and(|p| p.native_bluez_active) {
-            // Ensure v1.0.17 bt-power-mcu / bt-power-tcu S3 hooks are staged even when upgrading live
-            let _ = tokio::task::spawn_blocking(|| set_native_bluez_mode(true)).await;
-        }
-    }
-    let st_boot = state.clone();
-    let _ = tokio::task::spawn_blocking(move || {
-        st_boot.restart_supervisors();
-        write_heartbeat_and_statusbar(&st_boot);
-    })
-    .await;
 
-    // Heartbeat, statusbar capsule, S3 resume self-healing & dynamic Wi-Fi / native BlueZ watcher loop
+    // Boot bring-up + heartbeat, statusbar capsule, S3 resume self-healing & dynamic watcher loop
+    // (runs asynchronously AFTER :49530 is bound so UI/helper.sh never block on boot BT/USB bring-up)
     let st_hb = state.clone();
     tokio::spawn(async move {
+        // Auto-scan USB drives at startup if neither onboard hardware MFi nor offline files are ready
+        if !st_hb.mfi.status().ready {
+            let st_mfi = st_hb.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok((src, mfi_st)) = st_mfi.mfi.scan_usb_and_import() {
+                    st_mfi.log(format!(
+                        "[MFi] 启动自动从 U 盘 ({src}) 导入并验签证书 ({})",
+                        mfi_st.key_type
+                    ));
+                }
+            })
+            .await;
+        }
+
+        // Restore user's native BlueZ zero-dongle mode after reboot if persisted in prefs.json;
+        // only recover a parked OEM Synergy store when staying in OEM mode (or if bluez-* activation fails/is unsupported),
+        // avoiding a redundant `btd` stop/start bounce on every reboot when native BlueZ is enabled.
+        if st_hb.prefs.read().native_bluez_mode {
+            let _boot_bt_guard = st_hb
+                .wireless_toggling
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .ok()
+                .map(|_| WirelessToggleGuard(st_hb.clone()));
+            let probe_boot = tokio::task::spawn_blocking(probe_tesla_wireless).await.ok();
+            let mut need_oem_synergy_recovery = false;
+            if probe_boot.as_ref().is_some_and(|p| {
+                p.native_bluez_supported
+                    && (!p.native_bluez_active || !p.bluez_dbus_ready || !p.bluez_adapter_powered)
+            }) {
+                st_hb.log("[原车蓝牙] 检测到已开启「原车蓝牙零外设无线模式」，启动时自动恢复内置 BlueZ...");
+                match tokio::task::spawn_blocking(|| set_native_bluez_mode(true)).await {
+                    Ok(Ok(msg)) => st_hb.log(format!("[原车蓝牙] {msg}")),
+                    Ok(Err(e)) => {
+                        st_hb.log(format!("[原车蓝牙] 自动恢复失败: {e}"));
+                        need_oem_synergy_recovery = true;
+                    }
+                    Err(e) => {
+                        st_hb.log(format!("[原车蓝牙] 自动恢复异常: {e}"));
+                        need_oem_synergy_recovery = true;
+                    }
+                }
+            } else if probe_boot.as_ref().is_some_and(|p| p.native_bluez_active) {
+                // Ensure v1.0.17 bt-power-mcu / bt-power-tcu S3 hooks are staged even when upgrading live
+                let _ = tokio::task::spawn_blocking(|| set_native_bluez_mode(true)).await;
+            } else if probe_boot.as_ref().is_none_or(|p| !p.native_bluez_supported) {
+                need_oem_synergy_recovery = true;
+            }
+            if need_oem_synergy_recovery {
+                let _ = tokio::task::spawn_blocking(crate::bt_tesla::recover_parked_synergy_store_if_oem).await;
+            }
+        } else {
+            // Vehicle is in OEM Synergy mode: if a prior bluez-* run left Synergy pairings parked, restore cleanly.
+            let _ = tokio::task::spawn_blocking(crate::bt_tesla::recover_parked_synergy_store_if_oem).await;
+        }
+        let st_boot = st_hb.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            st_boot.restart_supervisors();
+            write_heartbeat_and_statusbar(&st_boot);
+        })
+        .await;
+
         let mut last_native_bt_retry: Option<Instant> = None;
         let mut last_car_ap_retry: Option<Instant> = None;
         let mut s3_detector = S3ResumeDetector::new_system();
@@ -4804,17 +5382,8 @@ async fn async_main() {
                         return;
                     }
 
-                    let (mode, want_bt, want_ap, ap_ssid, ap_pass) = {
-                        let p = st_rec.prefs.read();
-                        (
-                            p.mode.clone(),
-                            p.native_bluez_mode,
-                            p.car_softap_enabled,
-                            p.car_softap_ssid.clone(),
-                            p.car_softap_passphrase.clone(),
-                        )
-                    };
-                    if want_bt {
+                    let p_snap = st_rec.prefs.read().clone();
+                    if p_snap.native_bluez_mode {
                         match heal_native_bluez_after_s3() {
                             Ok(msg) => {
                                 st_rec.log(format!("[S3 唤醒恢复] {msg}"));
@@ -4825,9 +5394,13 @@ async fn async_main() {
                         }
                     }
                     if st_rec.phase_state.read().connected_transport() == "none" {
-                        if (mode == "auto" || mode == "wireless") && want_ap && is_softap_supported() {
+                        let probe_s3 = probe_tesla_wireless();
+                        if should_run_car_softap(&p_snap, &probe_s3) {
                             st_rec.car_ap.stop();
-                            match st_rec.car_ap.ensure_started(&ap_ssid, &ap_pass) {
+                            match st_rec
+                                .car_ap
+                                .ensure_started(&p_snap.car_softap_ssid, &p_snap.car_softap_passphrase)
+                            {
                                 Ok(ap_st) => st_rec.log(format!(
                                     "[S3 唤醒恢复] 已重建车载 {} 专网「{}」(Ch {} · {})",
                                     ap_st.band, ap_st.ssid, ap_st.channel, ap_st.ipv4
@@ -4844,16 +5417,7 @@ async fn async_main() {
                 continue;
             }
 
-            let (mode, want_native_bt, want_car_ap, ap_ssid, ap_pass) = {
-                let p = st_hb.prefs.read();
-                (
-                    p.mode.clone(),
-                    p.native_bluez_mode,
-                    p.car_softap_enabled,
-                    p.car_softap_ssid.clone(),
-                    p.car_softap_passphrase.clone(),
-                )
-            };
+            let p_snap = st_hb.prefs.read().clone();
             let (cur_transport, suppress_wireless) = {
                 let ps = st_hb.phase_state.read();
                 (
@@ -4864,6 +5428,7 @@ async fn async_main() {
             if is_native_bt_switching()
                 || st_hb.wireless_toggling.load(Ordering::Acquire)
                 || suppress_wireless
+                || (cur_transport == "none" && is_vehicle_display_sleeping())
             {
                 continue;
             }
@@ -4883,7 +5448,7 @@ async fn async_main() {
                 .await;
                 continue;
             }
-            if (mode == "auto" || mode == "wireless")
+            if (p_snap.mode == "auto" || p_snap.mode == "wireless")
                 && st_hb.mfi.status().ready
                 && !st_hb.selftest.is_running()
                 && cur_transport == "none"
@@ -4909,13 +5474,15 @@ async fn async_main() {
                     continue;
                 };
 
-                if want_car_ap && is_softap_supported() && !car_ap_active {
+                if should_run_car_softap(&p_snap, &probe_now) && !car_ap_active {
                     let due = last_car_ap_retry
                         .map(|t| t.elapsed() >= Duration::from_secs(8))
                         .unwrap_or(true);
                     if due {
                         last_car_ap_retry = Some(Instant::now());
                         let st_bg = st_hb.clone();
+                        let ap_ssid = p_snap.car_softap_ssid.clone();
+                        let ap_pass = p_snap.car_softap_passphrase.clone();
                         match tokio::task::spawn_blocking(move || {
                             let ap_st = st_bg.car_ap.ensure_started(&ap_ssid, &ap_pass)?;
                             st_bg.log(format!(
@@ -4938,7 +5505,7 @@ async fn async_main() {
                 let native_bt_unhealthy = !probe_now.native_bluez_active
                     || !probe_now.bluez_dbus_ready
                     || !probe_now.bluez_adapter_powered;
-                if want_native_bt && probe_now.native_bluez_supported && native_bt_unhealthy {
+                if p_snap.native_bluez_mode && probe_now.native_bluez_supported && native_bt_unhealthy {
                     let due = last_native_bt_retry
                         .map(|t| t.elapsed() >= Duration::from_secs(25))
                         .unwrap_or(true);
@@ -5007,44 +5574,6 @@ async fn async_main() {
         }
     });
 
-    let app = Router::new()
-        .route("/ws", get(ws_handler))
-        .route("/api/status", get(api_status))
-        .route("/api/diag", get(api_diag))
-        .route("/api/usb/recover", post(api_usb_recover))
-        .route("/api/mfi/status", get(api_mfi_status))
-        .route("/api/mfi/scan-usb", post(api_mfi_scan_usb))
-        .route("/api/mfi/upload", post(api_mfi_upload))
-        .route("/api/mfi/fs-list", get(api_mfi_fs_list))
-        .route("/api/mfi/import-paths", post(api_mfi_import_paths))
-        .route("/api/mfi/qr-portal", post(api_mfi_qr_portal))
-        .route("/api/prefs", post(api_prefs_update))
-        .route("/api/control", post(api_control))
-        .route("/api/selftest/start", post(api_selftest_start))
-        .route("/api/selftest/stop", post(api_selftest_stop))
-        .route("/api/bt/status", get(api_bt_status))
-        .route("/api/bt/enable", post(api_bt_enable))
-        .route("/api/bt/native-mode", post(api_bt_native_mode))
-        .route("/api/wifi/channel", post(api_wifi_channel))
-        .route("/api/wifi/softap", post(api_wifi_softap))
-        .route("/api/wireless/toggle", post(api_wireless_toggle))
-        .route("/api/bt/scan", post(api_bt_scan))
-        .route("/api/bt/pair", post(api_bt_pair))
-        .route("/api/bt/connect", post(api_bt_connect))
-        .route("/api/bt/disconnect", post(api_bt_disconnect))
-        .route("/api/bt/forget", post(api_bt_forget))
-        .route("/api/bt/discover", post(api_bt_discover))
-        .route("/api/bt/pair-confirm", post(api_bt_pair_confirm))
-        .route("/api/bt/restore-oem", post(api_bt_restore_oem))
-        .layer(axum::middleware::from_fn(cors_middleware))
-        .with_state(state.clone());
-
-    let (tx, rx) = mpsc::channel(256);
-    if let Err(e) = spawn_multi_netns_acceptor(CARPLAY_PORT, tx, netns_status) {
-        eprintln!("[carplay-d] FATAL bind 127.0.0.1:{CARPLAY_PORT}: {e}");
-        std::process::exit(1);
-    }
-
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
     tokio::select! {
         _ = serve_multi_netns(app, rx) => {}
@@ -5066,6 +5595,8 @@ async fn async_main() {
     let st_down = state.clone();
     let _ = tokio::task::spawn_blocking(move || {
         let _shutdown_op = st_down.supervisor_op_lock.lock();
+        // Restore HFP first (fast D-Bus call) before slow USB/SoftAP teardowns so SIGKILL cannot strand HFP.
+        st_down.restore_hfp_after_carplay(true);
         st_down.mfi.stop_qr_portal();
         st_down.selftest.stop();
         st_down.lan_relay.stop();

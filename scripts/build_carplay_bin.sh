@@ -2905,7 +2905,6 @@ const VENDOR_RESPONSE_LENGTH: usize = 1;
 const CONTROL_TRANSFER_TIMEOUT_MILLIS: u64 = 1_000;""",
     """const CARPLAY_CONFIGURATION_REQUEST: u8 = 0x52;
 const CARPLAY_CONFIGURATION_INDEX: u16 = 0x0004;
-const CARPLAY_MODE3_CONFIGURATION_INDEX: u16 = 0x0003;
 const VENDOR_RESPONSE_LENGTH: usize = 1;
 const CONTROL_TRANSFER_TIMEOUT_MILLIS: u64 = 1_000;
 const PREFLIGHT_SETTLE_MILLIS: u64 = 300;
@@ -3457,43 +3456,9 @@ replace_once(
                     _ => {}
                 }
             }
-            // NEVER send 0x52 wIndex=3 to an iOS 17+ device that already exposes USBMUX+CDC-NCM
-            // (Config 5), as wIndex=3 switches into non-CarPlay CoreDevice NCM without ff.fd.01!
-            if allow_mode3_fallback && !has_ncm_already {
-                self.diagnostic("CarPlay 0x52 wIndex=4 retries exhausted on non-NCM device; trying last-resort wIndex=3");
-                match handle.control_in(
-                    USB_VENDOR_DEVICE_IN,
-                    CARPLAY_CONFIGURATION_REQUEST,
-                    0,
-                    CARPLAY_MODE3_CONFIGURATION_INDEX,
-                    VENDOR_RESPONSE_LENGTH,
-                    CONTROL_TRANSFER_TIMEOUT_MILLIS,
-                ) {
-                    Ok(bytes) if bytes.len() == VENDOR_RESPONSE_LENGTH => return Ok(()),
-                    Err(UsbError::DeviceUnavailable(msg)) => {
-                        if self.wait_for_replacement_present(info, REENUM_ACCEPT_WAIT_MILLIS, is_cancelled)? {
-                            return Ok(());
-                        }
-                        return Err(UsbError::DeviceUnavailable(msg));
-                    }
-                    _ => {}
-                }
-                // Some xHCI controllers drop D+/D- when iOS accepts 0x52 wIndex=3; only treat as
-                // accepted if a replacement enumeration actually appears, otherwise fail fast on unplug.
-                std::thread::sleep(Duration::from_millis(150));
-                if self.replacement_present(info) {
-                    self.diagnostic("CarPlay 0x52 wIndex=3 triggered re-enumeration replacement");
-                    return Ok(());
-                }
-                if let Ok(devs) = self.discover()
-                    && !devs.iter().any(|d| d.key == info.key)
-                {
-                    return Err(UsbError::DeviceUnavailable(format!(
-                        "iPhone {} disconnected during 0x52 wIndex=3 transition",
-                        info.key
-                    )));
-                }
-            }
+            // Never send 0x52 wIndex=3: on modern iOS (17/18/26) wIndex=3 traps the iPhone into
+            // non-CarPlay CoreDevice CDC-NCM (05ac:1905) without USBMUX/iAP2.
+            let _ = has_ncm_already;
         }
         // iOS 12 and 15 reject this request even while unlocked, and a locked iPhone rejects it
         // too. Record what the iPhone exposes to tell them apart.
@@ -3503,7 +3468,7 @@ replace_once(
             "CarPlay configuration request transferred {transferred} of {VENDOR_RESPONSE_LENGTH} bytes"
         )))
     }""",
-    "host.rs request_car_play_reenumeration mode-3 fallback",
+    "host.rs request_car_play_reenumeration wIndex=4 only",
 )
 
 replace_once(
@@ -4174,8 +4139,8 @@ replace_once(
     }
 
     #[test]
-    fn locked_iphone_with_saved_record_surfaces_password_protected_then_unlock_and_mode3_succeeds() {
-        let phone = PreflightFakeIphone::new(true, true);
+    fn locked_iphone_with_saved_record_surfaces_password_protected_then_unlock_uses_windex4_only() {
+        let phone = PreflightFakeIphone::new(true, false);
         let host: Arc<dyn UsbHost> = Arc::new(PreflightFakeHost(phone.clone()));
         let store = TempDir::new();
         let memory = Arc::new(WiredSessionMemory::new());
@@ -4213,7 +4178,7 @@ replace_once(
         assert_eq!(phone.state.lock().open_handles, 0);
         assert_eq!(phone.state.lock().claimed_ifaces, 0);
 
-        // User unlocks the phone: stale record gets InvalidHostID -> cleared -> re-paired -> 0x52 wIndex=4 fails -> wIndex=3 succeeds -> CarPlay NCM!
+        // User unlocks the phone: stale record gets InvalidHostID -> cleared -> re-paired -> 0x52 wIndex=4 succeeds (never sends wIndex=3!)
         phone.unlock();
         let attachment = attach_direct_with_preflight(
             host,
@@ -4228,9 +4193,12 @@ replace_once(
             let st = phone.state.lock();
             assert!(st.trusted);
             assert!(st.reenumerated);
-            // Freshly paired device retries wIndex=4 patiently (5 total tries) before last-resort wIndex=3 on non-NCM!
-            let tail = &st.control_52_indices[st.control_52_indices.len().saturating_sub(6)..];
-            assert_eq!(tail, &[4, 4, 4, 4, 4, 3], "indices={:?}", st.control_52_indices);
+            assert!(!st.control_52_indices.is_empty());
+            assert!(
+                st.control_52_indices.iter().all(|&idx| idx == 4),
+                "must never send wIndex=3, got indices={:?}",
+                st.control_52_indices
+            );
         }
         assert_eq!(attachment.pair_records.load().unwrap().unwrap().host_id(), "HOST-LOCKED");
         attachment.link.closer.close();
@@ -5152,6 +5120,17 @@ replace_once(
             preflight_paired.load(Ordering::Acquire),
         )?;""",
     "bootstrap.rs open_carkit and attach_with_preflight",
+)
+
+replace_once(
+    "crates/cars-session/src/wired/bootstrap.rs",
+    """        let air_play = CarPlayConfig::air_play(&self.config)?;""",
+    """        // Wired USB CarPlay negotiates zero-overhead LPCM microphone uplink (0x4154) directly
+        // from Tesla's cabin mic (`arecord -D plug:speechrec`), while Wireless CarPlay keeps
+        // `microphone_opus = true` in `CarPlayConfig::air_play`.
+        let mut air_play = CarPlayConfig::air_play(&self.config)?;
+        air_play.microphone_opus = false;""",
+    "bootstrap.rs wired microphone_opus=false",
 )
 
 replace_once(

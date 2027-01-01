@@ -108,6 +108,21 @@
   #fab-gear.dimmed { opacity: 0.16; }
   #fab-gear:active { transform: scale(0.92); opacity: 1 !important; }
 
+  /* Floating fullscreen restore pill (shown when CarPlay is shrunk to card view, e.g. after voice command) */
+  #fab-fullscreen {
+    position: fixed; top: 18px; right: 20px; z-index: 42;
+    height: 40px; padding: 0 15px; border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.24);
+    background: rgba(20, 22, 28, 0.78);
+    color: #fff; font-size: 13.5px; font-weight: 600;
+    display: none; align-items: center; gap: 6px;
+    cursor: pointer; backdrop-filter: blur(12px);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.36);
+    transition: transform 0.15s ease, background-color 0.15s ease;
+  }
+  #fab-fullscreen.visible { display: inline-flex; }
+  #fab-fullscreen:active { transform: scale(0.94); }
+
   /* Idle / Onboarding Canvas (Scheme A — Tesla OEM Pure) */
   #idle-screen {
     position: fixed; inset: 0; z-index: 20;
@@ -510,6 +525,14 @@
 
 <div id="audio-unlock-pill" onclick="ensureAudioReady(true)">轻触屏幕开启车机音响</div>
 
+<button id="fab-fullscreen" type="button" aria-label="恢复全屏" onclick="requestCarPlayFullscreen(true)">
+  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+    <polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/>
+    <line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/>
+  </svg>
+  <span>全屏</span>
+</button>
+
 <button id="fab-gear" aria-label="CarPlay 设置" onclick="openSettings()">
   <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
     <circle cx="12" cy="12" r="3.2"/>
@@ -539,7 +562,8 @@
       一次性导入 <code>identity.pk8</code> 与 <code>certificate.p7b</code>，校验通过后本向导将永久隐藏。
     </p>
     <div class="mfi-actions">
-      <button class="btn primary" onclick="scanUsbMfi()">一键扫描 U 盘导入</button>
+      <button class="btn primary" id="btn-use-hw-mfi" style="display:none" onclick="useHardwareMfi()">使用原车板载硬件 MFi 芯片（免证书）</button>
+      <button class="btn primary" id="btn-scan-usb-mfi" onclick="scanUsbMfi()">一键扫描 U 盘导入</button>
       <div class="btn-grid-2">
         <button class="btn" id="btn-qr-portal" onclick="toggleQrPortal()">手机扫码上传</button>
         <button class="btn" id="btn-local-browser" onclick="toggleLocalBrowser()">浏览车机文件</button>
@@ -739,6 +763,14 @@
       </div>
     </div>
 
+    <div class="sec-group">
+      <div class="sec-lbl">窗口显示</div>
+      <div class="seg seg-2" id="seg-win-mode">
+        <button data-val="max" onclick="requestCarPlayFullscreen(true)">全屏显示</button>
+        <button data-val="card" onclick="requestCarPlayFullscreen(false)">卡片窗口</button>
+      </div>
+    </div>
+
     <div class="divider"></div>
 
     <div>
@@ -766,7 +798,7 @@
   'use strict';
   const API = 'http://127.0.0.1:49530';
   const WS_URL = 'ws://127.0.0.1:49530/ws';
-  const UI_VERSION = '1.0.21';
+  const UI_VERSION = '1.0.22';
   const WS_BACKOFF_MS = [400, 800, 1500, 2500];
   const KEYFRAME_MIN_INTERVAL_MS = 1500;
 
@@ -774,6 +806,7 @@
   const ctx = canvas.getContext('2d', { alpha: false }) || canvas.getContext('2d');
   const idleScreen = document.getElementById('idle-screen');
   const fabGear = document.getElementById('fab-gear');
+  const fabFullscreen = document.getElementById('fab-fullscreen');
   const audioUnlockPill = document.getElementById('audio-unlock-pill');
   const audioEl = document.getElementById('cp-audio-el');
 
@@ -1468,6 +1501,7 @@
         hasLiveVideo = true;
         idleScreen.classList.add('hidden');
         fabGear.classList.add('visible');
+        updateFullscreenPill(lastStatus);
         scheduleDimUi();
       }
       const now = performance.now();
@@ -1996,7 +2030,20 @@
     document.querySelectorAll('#seg-audio button').forEach((b) => {
       b.classList.toggle('active', b.dataset.val === audioMode);
     });
+    const winMax = st && typeof st.window_maximized === 'boolean' ? st.window_maximized : null;
+    document.querySelectorAll('#seg-win-mode button').forEach((b) => {
+      b.classList.toggle('active', winMax !== null && ((b.dataset.val === 'max') === winMax));
+    });
     renderPairedPhones(st);
+  }
+
+  function updateFullscreenPill(st) {
+    if (!fabFullscreen) return;
+    const winMax = st && typeof st.window_maximized === 'boolean' ? st.window_maximized : null;
+    const scrW = (window.screen && window.screen.width) ? window.screen.width : 1920;
+    const cardSizedViewport = window.innerWidth > 0 && window.innerWidth < Math.min(1420, Math.round(scrW * 0.82));
+    const show = hasLiveVideo && (winMax === false || (winMax === null && cardSizedViewport));
+    fabFullscreen.classList.toggle('visible', show);
   }
 
   function renderBtPairingBanner(st) {
@@ -2192,7 +2239,24 @@
         fabGear.classList.add('visible');
       }
       document.getElementById('btn-mfi-back').style.display = (mfiReady && manualMfiOpen) ? 'inline-block' : 'none';
-      document.getElementById('mfi-card-title').textContent = mfiReady ? '更换离线 MFi 证书' : '首次使用 · 导入 MFi 证书';
+      const mfiSrc = (st.mfi && st.mfi.source) || 'none';
+      const hwAvail = !!(st.mfi && st.mfi.hardware_available);
+      document.getElementById('mfi-card-title').textContent = mfiReady ? '管理 MFi 鉴权方式' : '首次使用 · 导入 MFi 证书';
+      const mfiSubEl = document.getElementById('mfi-card-sub');
+      if (mfiSubEl) {
+        if (mfiReady) {
+          mfiSubEl.textContent = '当前生效：' + (st.mfi.key_type || '已就绪') + '（' + (st.mfi.cert_bytes || 0) + 'B）';
+        } else {
+          mfiSubEl.innerHTML = '未检测到板载硬件 MFi 芯片；一次性导入 <code>identity.pk8</code> 与 <code>certificate.p7b</code>，校验通过后本向导将永久隐藏。';
+        }
+      }
+      const hwBtn = document.getElementById('btn-use-hw-mfi');
+      const usbBtn = document.getElementById('btn-scan-usb-mfi');
+      if (hwBtn) {
+        const showHwBtn = hwAvail && mfiSrc !== 'hardware_i2c';
+        hwBtn.style.display = showHwBtn ? 'block' : 'none';
+        if (usbBtn) usbBtn.classList.toggle('primary', !showHwBtn);
+      }
 
       // QR portal inside MFi onboarding card
       const qrWrap = document.getElementById('qr-wrap');
@@ -2287,12 +2351,13 @@
       const wifiMode = getWifiChannelMode(st);
       const apUnsupported = ap.supported === false;
       const isSharedWifi = wifiMode === 'shared_wifi' || apUnsupported;
-      const netStepLabel = isSharedWifi ? '共享 Wi-Fi' : '5GHz 专网';
+      const isTcuSap = !!ap.is_tcu_sap;
+      const netStepLabel = isSharedWifi ? '共享 Wi-Fi' : (isTcuSap ? 'TCU 专网' : '5GHz 专网');
       const sharedWifiReady = !!(wp.wlan_ip && (wp.wlan_ssid || (st.prefs && st.prefs.wifi_ssid)));
       const btNoAdapter = !wp.native_bluez_supported && !wp.bluez_dbus_ready && (!Array.isArray(wp.usb_bt_dongles) || wp.usb_bt_dongles.length === 0);
       const isBcmChip = String(wp.tesla_bt_type || '').toLowerCase() === 'bcm';
       const wSub = btSwitching
-        ? (isSharedWifi ? '正在配置原车蓝牙与共享 Wi-Fi 通道（约 6~8 秒）…' : '正在配置车载 5GHz 专网与蓝牙（约 6~8 秒）…')
+        ? (isSharedWifi ? '正在配置原车蓝牙与共享 Wi-Fi 通道（约 6~8 秒）…' : '正在配置车载无线专网与蓝牙（约 6~8 秒）…')
         : wirelessOn
           ? (btNoAdapter
               ? (isBcmChip
@@ -2305,8 +2370,10 @@
                           ? '本车不支持虚拟热点 · 请在车机右上角连接手机热点（共享 Wi-Fi）'
                           : '已开启 · 共享 Wi-Fi（请先在车机右上角连接热点）'))
                   : (ap.active
-                      ? ('已开启 · ' + (ap.ssid || 'Tesla-CarPlay') + (phoneJoined ? ' · 手机已接入' : '（手机保持 5G 流量）'))
-                      : '已开启 · 正在准备车载 5GHz 专网…')))
+                      ? (isTcuSap
+                          ? ('已开启 · TCU 原厂热点「' + (ap.ssid || 'Tesla') + '」' + (phoneJoined ? ' · 手机已接入' : ''))
+                          : ('已开启 · ' + (ap.ssid || 'Tesla-CarPlay') + (phoneJoined ? ' · 手机已接入' : '（手机保持 5G 流量）')))
+                      : '已开启 · 正在准备车载无线专网…')))
           : '已关闭 · 当前仅使用手套箱有线直连';
       document.getElementById('wait-wireless-sub').textContent = wSub;
       document.getElementById('modal-wireless-sub').textContent = wSub;
@@ -2389,6 +2456,41 @@
             '手机已信任，正在完成 CarPlay 加密握手并拉起画面，请勿拔线…',
           ],
           showRecovery: false,
+        });
+      } else if (phase === 'IAP2_MFI_REJECTED') {
+        showWiredGuide = true;
+        titleEl.textContent = 'MFi 证书鉴权未通过';
+        subEl.textContent = 'iPhone 在收到 0xAA01 证书后未返回 0xAA02 签名质询，请确认离线 MFi 证书有效';
+        setStep(1, 'done', 'USB 接入'); setStep(2, 'done', '已信任'); setStep(3, 'active', 'MFi 鉴权');
+        line1.className = 'step-line done'; line2.className = 'step-line';
+        renderWiredGuide({
+          show: true,
+          tone: 'tone-warn',
+          title: 'MFi 证书鉴权未通过（非锁屏）',
+          lines: [
+            '① iPhone 已通过信任，但收到 0xAA01 证书后未返回 0xAA02 质询或返回鉴权失败',
+            '② 请点击右上角设置 →「更换 MFi 证书」确认 identity.pk8 与 certificate.p7b 有效',
+            '③ 若证书确认无误，可尝试下方重置手套箱 USB 供电或更换数据线',
+          ],
+          showRecovery: true,
+          recoveryHint: '更换证书或重置 USB 通道以重新握手：',
+        });
+      } else if (phase === 'WIRED_START_TIMEOUT') {
+        showWiredGuide = true;
+        titleEl.textContent = '有线 CarPlay 通道响应超时';
+        subEl.textContent = '手机已解锁并通过信任，但 USB NCM 网络通道未收到 iPhone AirPlay 回连';
+        setStep(1, 'done', 'USB 接入'); setStep(2, 'done', '已信任'); setStep(3, 'active', '等待回连');
+        line1.className = 'step-line done'; line2.className = 'step-line';
+        renderWiredGuide({
+          show: true,
+          tone: 'tone-warn',
+          title: '有线 CarPlay 握手超时（非锁屏）',
+          lines: [
+            '① 请确认 iPhone「设置 → 屏幕使用时间 → 内容和隐私访问限制」中未禁用 CarPlay',
+            '② 若此前出现过异常断连，系统正在自动重试；也可点击下方一键重置恢复',
+          ],
+          showRecovery: true,
+          recoveryHint: '长时间未进入 CarPlay？可一键重置恢复：',
         });
       } else if (usbDetected && !st.lockdown_paired && phase === 'PAIRING') {
         showWiredGuide = true;
@@ -2538,13 +2640,14 @@
         idleScreen.classList.remove('hidden');
         fabGear.classList.remove('visible', 'dimmed');
       }
+      updateFullscreenPill(st);
 
       // Update collapsed troubleshooting telemetry & logs
       const audioDesc = (st.prefs && st.prefs.tesla_bt_audio_bypass)
         ? '原车蓝牙'
         : ((st.video && st.video.audio_desc) || '车机音响待命');
       document.getElementById('trouble-summary').textContent =
-        '连接排障与证书（MFi ' + (mfiReady ? '已就绪' : '未导入') + '）';
+        '连接排障与证书（MFi: ' + (mfiReady ? ((st.mfi && st.mfi.source === 'hardware_i2c') ? '原车硬件芯片' : '离线证书已就绪') : '未就绪') + '）';
       document.getElementById('telem-line').textContent =
         'v' + UI_VERSION + ' · ' + (st.prefs.width || 1920) + '×' + (st.prefs.height || 1200) +
         ' · ' + measuredFps + 'fps · ' + audioDesc +
@@ -2668,6 +2771,27 @@
     );
   };
 
+  window.requestCarPlayFullscreen = async (maximize) => {
+    try {
+      const r = await apiFetch('/api/window/fullscreen', {
+        method: 'POST',
+        timeoutMs: 8000,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ maximize: !!maximize }),
+      });
+      if (r && r.ok) {
+        if (lastStatus) lastStatus.window_maximized = !!maximize;
+        syncSettingsControls();
+        updateFullscreenPill(lastStatus);
+        showToast(r.message || (maximize ? '已切换全屏显示' : '已切换卡片窗口'), 'ok');
+      } else {
+        showToast((r && r.error) || '窗口切换失败（请确认车机桌面正在运行）', 'warn');
+      }
+    } catch (e) {
+      showToast(e.message || '窗口切换请求失败', 'err');
+    }
+  };
+
   window.setWifiChannel = async (mode) => {
     if (prefsSaving) return;
     prefsSaving = true;
@@ -2779,7 +2903,7 @@
     try {
       const r = await apiFetch('/api/wireless/toggle', {
         method: 'POST',
-        timeoutMs: 45000,
+        timeoutMs: 75000,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ enable }),
       });
@@ -2933,7 +3057,7 @@
     try {
       const r = await apiFetch('/api/bt/restore-oem', {
         method: 'POST',
-        timeoutMs: 45000,
+        timeoutMs: 75000,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({}),
       });
@@ -3003,6 +3127,22 @@
       chips.appendChild(b);
     });
   }
+
+  window.useHardwareMfi = async () => {
+    showToast('正在探测并验签原车板载硬件 MFi 芯片…', '');
+    try {
+      const r = await apiFetch('/api/mfi/use-hardware', { method: 'POST' });
+      if (r && r.ok) {
+        manualMfiOpen = false;
+        showToast('已启用原车板载硬件 MFi (' + r.mfi.key_type + ')', 'ok');
+      } else {
+        showToast((r && r.error) || '未检测到可用板载硬件 MFi 芯片', 'warn');
+      }
+      pollStatus();
+    } catch (e) {
+      showToast(e.message || '硬件 MFi 探测失败', 'err');
+    }
+  };
 
   window.scanUsbMfi = async () => {
     showToast('正在扫描车机 U 盘与目录…', '');
@@ -3262,6 +3402,7 @@
   };
 
   // Initialize
+  window.addEventListener('resize', () => updateFullscreenPill(lastStatus));
   const inpSharedSsid = document.getElementById('inp-shared-ssid');
   if (inpSharedSsid) {
     inpSharedSsid.addEventListener('input', () => { sharedSsidDirty = true; });

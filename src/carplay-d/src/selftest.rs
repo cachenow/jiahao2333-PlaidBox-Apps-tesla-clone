@@ -1222,13 +1222,571 @@ fn selftest_known_phones_and_bt_guards() -> Result<(), String> {
     Ok(())
 }
 
+/// Tests onboard I2C hardware MFi bus safety filtering (`AMD MP2` whitelist only, zero Atom
+/// `Synopsys DesignWare` fallback), strict Auth 3.0 register semantics (no `0x20` write, 128B
+/// paged `0x31..0x35` reads, no re-select on pending-read NACK, `0x40` & `0x05` validation),
+/// and real P-256 ECDSA challenge-response cryptographic verification.
+pub fn selftest_hardware_i2c_mfi() -> Result<(), String> {
+    use crate::mfi_store::{I2cHalfDuplexBus, OnboardI2cMfiAuthenticator, discover_safe_mfi_i2c_buses};
+    use p256::ecdsa::signature::hazmat::PrehashSigner;
+    use p256::ecdsa::{Signature, SigningKey};
+    use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+
+    // 1. Verify safe I2C bus filtering on mocked AMD infoz AND Intel Atom sysfs/dev layouts
+    let base = std::env::temp_dir().join(format!("carplay_i2c_selftest_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let sys_i2c = base.join("sys_i2c");
+    let dev_dir = base.join("dev");
+    std::fs::create_dir_all(&dev_dir).map_err(|e| e.to_string())?;
+    for (n, name) in [
+        (0u32, "Synopsys DesignWare I2C adapter"),
+        (1, "Synopsys DesignWare I2C adapter"),
+        (2, "AMD MP2 i2c bus 0"),
+        (3, "AMD MP2 i2c bus 1"),
+        (4, "AMDGPU DM i2c hw bus 0"),
+        (5, "SMBus PIIX4 adapter at 0b00"),
+    ] {
+        let d = sys_i2c.join(format!("i2c-{n}"));
+        std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
+        std::fs::write(d.join("name"), format!("{name}\n")).map_err(|e| e.to_string())?;
+        std::fs::write(dev_dir.join(format!("i2c-{n}")), b"").map_err(|e| e.to_string())?;
+    }
+    #[cfg(unix)]
+    let _ = std::os::unix::fs::symlink("i2c-1", dev_dir.join("i2c-usb-power"));
+    let buses = discover_safe_mfi_i2c_buses(&sys_i2c, &dev_dir);
+    let bus_nums: Vec<u32> = buses.iter().map(|(n, _, _)| *n).collect();
+    if bus_nums != vec![2, 3] {
+        let _ = std::fs::remove_dir_all(&base);
+        return Err(format!("expected only AMD MP2 buses [2, 3], got {bus_nums:?}"));
+    }
+
+    // Intel Atom MCU2 layout (DesignWare only, zero AMD MP2) MUST yield empty bus list
+    let atom_sys = base.join("atom_sys");
+    let atom_dev = base.join("atom_dev");
+    std::fs::create_dir_all(&atom_dev).map_err(|e| e.to_string())?;
+    for (n, name) in [
+        (0u32, "Synopsys DesignWare I2C adapter"),
+        (2, "Synopsys DesignWare I2C adapter"),
+        (4, "i915 gmbus dpb"),
+        (5, ""),
+    ] {
+        let d = atom_sys.join(format!("i2c-{n}"));
+        std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
+        std::fs::write(d.join("name"), format!("{name}\n")).map_err(|e| e.to_string())?;
+        std::fs::write(atom_dev.join(format!("i2c-{n}")), b"").map_err(|e| e.to_string())?;
+    }
+    let atom_buses = discover_safe_mfi_i2c_buses(&atom_sys, &atom_dev);
+    let _ = std::fs::remove_dir_all(&base);
+    if !atom_buses.is_empty() {
+        return Err(format!("Intel Atom DesignWare buses must never be probed, got {atom_buses:?}"));
+    }
+
+    // 2. Build a real P-256 X.509 DER cert (>256B to exercise multi-page 0x31..0x33 reads)
+    //    and mock a strict Apple Auth 3.0 chip that:
+    //    - NACKs once from sleep on first write
+    //    - NACKs first 2 read() attempts after register select and FAILS if reg is re-selected!
+    //    - Rejects any write to removed Auth 2.0 register 0x20
+    //    - Rejects any read >128B on 0x31..0x35
+    let sk = SigningKey::from_bytes(&[0x37u8; 32].into()).map_err(|e| e.to_string())?;
+    let vk = *sk.verifying_key();
+    let cert_der = build_minimal_p256_x509_der(&vk);
+    if cert_der.len() <= 128 {
+        return Err(format!("test cert too short ({}) to test multi-page reads", cert_der.len()));
+    }
+
+    struct MockAuth3Chip {
+        sk: SigningKey,
+        cert: Vec<u8>,
+        asleep: AtomicBool,
+        sel_reg: AtomicU8,
+        pending_read_nacks: AtomicUsize,
+        challenge: parking_lot::Mutex<Vec<u8>>,
+        last_sig: parking_lot::Mutex<Vec<u8>>,
+        status_polls: AtomicUsize,
+    }
+
+    impl I2cHalfDuplexBus for MockAuth3Chip {
+        fn write(&self, addr_7bit: u8, data: &[u8]) -> Result<(), String> {
+            if addr_7bit != 0x10 {
+                return Err("NACK wrong addr".to_owned());
+            }
+            if self.asleep.swap(false, Ordering::AcqRel) {
+                return Err("EIO waking from sleep".to_owned());
+            }
+            if self.pending_read_nacks.load(Ordering::Acquire) > 0 {
+                return Err("PROTOCOL BUG: re-selected register during pending read NACK!".to_owned());
+            }
+            let reg = data[0];
+            let payload = &data[1..];
+            if reg == 0x20 {
+                return Err("PROTOCOL BUG: Auth 3.0 must never write removed register 0x20".to_owned());
+            }
+            self.sel_reg.store(reg, Ordering::Release);
+            if payload.is_empty() && (reg == 0x31 || reg == 0x12) {
+                self.pending_read_nacks.store(2, Ordering::Release);
+            }
+            match reg {
+                0x21 => {
+                    if payload.len() != 32 {
+                        return Err(format!("Auth 3.0 0x21 expects 32B digest, got {}", payload.len()));
+                    }
+                    *self.challenge.lock() = payload.to_vec();
+                }
+                0x10 if payload == [0x01] => {
+                    let ch = self.challenge.lock().clone();
+                    let sig: Signature = self.sk.sign_prehash(&ch).map_err(|e| e.to_string())?;
+                    *self.last_sig.lock() = sig.to_bytes().to_vec();
+                    self.status_polls.store(0, Ordering::Release);
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+
+        fn read(&self, addr_7bit: u8, len: usize) -> Result<Vec<u8>, String> {
+            if addr_7bit != 0x10 {
+                return Err("NACK wrong addr".to_owned());
+            }
+            let nacks = self.pending_read_nacks.load(Ordering::Acquire);
+            if nacks > 0 {
+                self.pending_read_nacks.store(nacks - 1, Ordering::Release);
+                return Err("EAGAIN chip busy preparing read".to_owned());
+            }
+            let reg = self.sel_reg.load(Ordering::Acquire);
+            match reg {
+                0x00 => Ok(vec![0x07]),
+                0x02 => Ok(vec![0x03]),
+                0x05 => Ok(vec![0x00]),
+                0x40 => Ok(vec![0xc0]),
+                0x30 => Ok((self.cert.len() as u16).to_be_bytes().to_vec()),
+                0x31..=0x35 => {
+                    if len > 128 {
+                        return Err(format!("PROTOCOL BUG: cert page 0x{reg:02x} read len {len} > 128"));
+                    }
+                    let offset = usize::from(reg - 0x31) * 128;
+                    if offset + len > self.cert.len() {
+                        return Err(format!("cert read out of bounds offset={offset} len={len}"));
+                    }
+                    Ok(self.cert[offset..offset + len].to_vec())
+                }
+                0x10 => {
+                    let n = self.status_polls.fetch_add(1, Ordering::AcqRel);
+                    Ok(vec![if n == 0 { 0x00 } else { 0x10 }])
+                }
+                0x11 => {
+                    let slen = self.last_sig.lock().len() as u16;
+                    Ok(slen.to_be_bytes().to_vec())
+                }
+                0x12 => Ok(self.last_sig.lock().clone()),
+                _ => Err(format!("unexpected reg 0x{reg:02x}")),
+            }
+        }
+    }
+
+    let chip = MockAuth3Chip {
+        sk,
+        cert: cert_der.clone(),
+        asleep: AtomicBool::new(true),
+        sel_reg: AtomicU8::new(0),
+        pending_read_nacks: AtomicUsize::new(0),
+        challenge: parking_lot::Mutex::new(Vec::new()),
+        last_sig: parking_lot::Mutex::new(Vec::new()),
+        status_polls: AtomicUsize::new(0),
+    };
+    let loaded = OnboardI2cMfiAuthenticator::probe_and_init(chip, 0x10, "/dev/i2c-2 @ 0x10".to_owned(), true)?;
+    if loaded.source != "hardware_i2c" || loaded.cert_bytes != cert_der.len() {
+        return Err(format!("unexpected loaded hw mfi metadata: source={} bytes={}", loaded.source, loaded.cert_bytes));
+    }
+    let got_cert = loaded.authenticator.read_certificate(4096).map_err(|e| e.to_string())?;
+    if got_cert != cert_der {
+        return Err("cached hardware certificate mismatch".to_owned());
+    }
+    let sig = loaded.authenticator.sign_challenge(&[0x55u8; 32]).map_err(|e| e.to_string())?;
+    if sig.len() != 64 || loaded.signatures.load(Ordering::Relaxed) != 1 {
+        return Err(format!("unexpected runtime signature len={} count={}", sig.len(), loaded.signatures.load(Ordering::Relaxed)));
+    }
+    Ok(())
+}
+
+fn der_tlv(tag: u8, val: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    if val.len() < 128 {
+        out.push(val.len() as u8);
+    } else if val.len() < 256 {
+        out.push(0x81);
+        out.push(val.len() as u8);
+    } else {
+        out.push(0x82);
+        out.push((val.len() >> 8) as u8);
+        out.push((val.len() & 0xff) as u8);
+    }
+    out.extend_from_slice(val);
+    out
+}
+
+fn build_minimal_p256_x509_der(vk: &p256::ecdsa::VerifyingKey) -> Vec<u8> {
+    let version = der_tlv(0xa0, &der_tlv(0x02, &[0x02]));
+    let serial = der_tlv(0x02, &[0x01]);
+    // ecdsa-with-SHA256 OID 1.2.840.10045.4.3.2
+    let sig_alg = der_tlv(0x30, &der_tlv(0x06, &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]));
+    let cn_atv = der_tlv(
+        0x30,
+        &[der_tlv(0x06, &[0x55, 0x04, 0x03]), der_tlv(0x13, b"MFiTest")].concat(),
+    );
+    let name = der_tlv(0x30, &der_tlv(0x31, &cn_atv));
+    let validity = der_tlv(
+        0x30,
+        &[der_tlv(0x17, b"230101000000Z"), der_tlv(0x17, b"491231235959Z")].concat(),
+    );
+    let ec_alg = der_tlv(
+        0x30,
+        &[
+            der_tlv(0x06, &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]), // id-ecPublicKey
+            der_tlv(0x06, &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]), // prime256v1
+        ]
+        .concat(),
+    );
+    let ep = vk.to_sec1_point(false);
+    let mut bitstr = vec![0x00];
+    bitstr.extend_from_slice(ep.as_bytes());
+    let spki = der_tlv(0x30, &[ec_alg, der_tlv(0x03, &bitstr)].concat());
+    let tbs = der_tlv(
+        0x30,
+        &[version, serial, sig_alg.clone(), name.clone(), validity, name, spki].concat(),
+    );
+    let dummy_sig = der_tlv(0x03, &[0x00, 0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01]);
+    der_tlv(0x30, &[tbs, sig_alg, dummy_sig].concat())
+}
+
+/// Regression self-tests for v1.0.22 covering #15 (TCU SAP VLAN parsing & SapPwd redaction),
+/// #18 (XPin list, 4-helper AppArmor complain profile, Synergy bt_devices.xml RENAME_NOREPLACE
+/// parking, virtual TCU PTY hci* discovery while excluding vhci), #21 (bcmdhd single-channel
+/// SoftAP planner), #22 (WiredHandshakeTracker lock vs timeout vs MFi 0xAA01 rejection), and
+/// #23 (QtCar GUI_appWindowStates parser, voice-end fullscreen restore tracker, display sleep guard).
+pub fn selftest_v1022_regressions() -> Result<(), String> {
+    use crate::bt_tesla::{
+        FrontBtStoreKind, TeslaWirelessProbe, apparmor_file_defines_profile_for,
+        build_apparmor_complain_profile, build_xpin_exceptions_list, classify_bt_devices_xml,
+        list_front_hci_adapters_in, park_synergy_bt_store_in, restore_synergy_bt_store_in,
+    };
+    use crate::car_ap::{
+        parse_phy_capabilities, parse_proc_net_vlan_is_tcu_sap, plan_softap_frequencies,
+    };
+    use crate::window_mgr::{
+        VoiceWindowRestoreTracker, is_display_sleeping_in, is_voice_overlay_active,
+        parse_carplay_window_state,
+    };
+    use crate::{CarPlayPrefs, WiredHandshakeTracker, redact_diag_line, should_run_car_softap_given};
+    use cars_session::phone::LinkStatus;
+
+    // 1. #18 XPin exceptions list & 4-helper AppArmor complain profile
+    let xpin = build_xpin_exceptions_list(&["/run/appstore/services/carplay.native/bt-type-bluez"]);
+    if !xpin.starts_with("## XPin Exceptions List\n")
+        || !xpin.contains("/run/appstore/services/carplay.native/bt-type-bluez\n")
+    {
+        return Err(format!("unexpected XPin exceptions list: {xpin:?}"));
+    }
+    let aa = build_apparmor_complain_profile("/usr/bin/btattach");
+    if !aa.contains("profile /usr/bin/btattach flags=(complain)") {
+        return Err(format!("unexpected AppArmor complain profile: {aa:?}"));
+    }
+    // AppArmor stock-profile matcher must match real profile headers and reject exec rules in btd/bt-power
+    let btd_exec_rule_file = "profile /usr/bin/btd {\n  /usr/bin/btattach px,\n  /usr/bin/bttcuctl rix, # comment {\n}\n";
+    let stock_helper_file = "/usr/bin/btattach flags=(enforce) {\n  #include <abstractions/base>\n}\n";
+    let named_helper_file = "profile btattach /usr/bin/btattach flags=(enforce) {\n}\n";
+    if apparmor_file_defines_profile_for(btd_exec_rule_file, "/usr/bin/btattach")
+        || apparmor_file_defines_profile_for(btd_exec_rule_file, "/usr/bin/bttcuctl")
+        || !apparmor_file_defines_profile_for(stock_helper_file, "/usr/bin/btattach")
+        || !apparmor_file_defines_profile_for(named_helper_file, "/usr/bin/btattach")
+        || !apparmor_file_defines_profile_for(&aa, "/usr/bin/btattach")
+    {
+        return Err("apparmor_file_defines_profile_for misclassified profile header vs exec rule".to_owned());
+    }
+
+    // 2. #18 Synergy bt_devices.xml RENAME_NOREPLACE park & restore + vhci vs virtual TCU PTY hci
+    let base = std::env::temp_dir().join(format!("carplay_v1022_selftest_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let _guard = TempDirGuard(base.clone());
+
+    let bt_store_dir = base.join("btd");
+    std::fs::create_dir_all(&bt_store_dir).map_err(|e| e.to_string())?;
+    let synergy_xml = b"<?xml version=\"1.0\"?><bt_devices><dev/></bt_devices>";
+    let synergy_empty_self = b"<?xml version=\"1.0\"?>\n<bt_devices/>\n";
+    let synergy_empty_pair = b"<?xml version=\"1.0\"?><bt_devices> <!-- empty --> </bt_devices>";
+    let lgit_xml = b"<X_CYPRESS_COM_BluetoothAdapter/>";
+    if classify_bt_devices_xml(synergy_xml) != FrontBtStoreKind::Synergy
+        || classify_bt_devices_xml(synergy_empty_self) != FrontBtStoreKind::SynergyEmpty
+        || classify_bt_devices_xml(synergy_empty_pair) != FrontBtStoreKind::SynergyEmpty
+        || classify_bt_devices_xml(lgit_xml) != FrontBtStoreKind::Lgit
+    {
+        return Err("classify_bt_devices_xml misclassified Synergy/Empty/LGIT XML".to_owned());
+    }
+    std::fs::write(bt_store_dir.join("bt_devices.xml"), synergy_xml).map_err(|e| e.to_string())?;
+    if !park_synergy_bt_store_in(&bt_store_dir) {
+        return Err("park_synergy_bt_store_in failed on clean Synergy XML".to_owned());
+    }
+    if bt_store_dir.join("bt_devices.xml").exists()
+        || !bt_store_dir.join(".plaidbox-synergy-bt_devices.xml").is_file()
+    {
+        return Err("park_synergy_bt_store_in did not move bt_devices.xml to parked file".to_owned());
+    }
+    // If an active populated Synergy file re-appears alongside parked file, both park & restore MUST refuse to clobber it
+    std::fs::write(bt_store_dir.join("bt_devices.xml"), synergy_xml).map_err(|e| e.to_string())?;
+    if restore_synergy_bt_store_in(&bt_store_dir) || park_synergy_bt_store_in(&bt_store_dir) {
+        return Err("must refuse to overwrite a populated active Synergy file alongside parked backup".to_owned());
+    }
+    // If OEM `btd` wrote only an empty `<bt_devices/>` boot stub alongside parked pairings, both park & restore must safely stash it
+    std::fs::write(bt_store_dir.join("bt_devices.xml"), synergy_empty_self).map_err(|e| e.to_string())?;
+    if !park_synergy_bt_store_in(&bt_store_dir) || bt_store_dir.join("bt_devices.xml").exists() {
+        return Err("park_synergy_bt_store_in did not safely stash empty Synergy boot stub".to_owned());
+    }
+    std::fs::write(bt_store_dir.join("bt_devices.xml"), synergy_empty_pair).map_err(|e| e.to_string())?;
+    if !restore_synergy_bt_store_in(&bt_store_dir)
+        || classify_bt_devices_xml(&std::fs::read(bt_store_dir.join("bt_devices.xml")).map_err(|e| e.to_string())?)
+            != FrontBtStoreKind::Synergy
+    {
+        return Err("restore_synergy_bt_store_in did not stash empty Synergy stub and restore parked pairings".to_owned());
+    }
+    // Re-park populated Synergy, then verify LGIT written during bluez-* mode is cleanly stashed on restore
+    if !park_synergy_bt_store_in(&bt_store_dir) {
+        return Err("re-park of populated Synergy XML failed".to_owned());
+    }
+    std::fs::write(bt_store_dir.join("bt_devices.xml"), lgit_xml).map_err(|e| e.to_string())?;
+    if !park_synergy_bt_store_in(&bt_store_dir) {
+        return Err("park_synergy_bt_store_in should succeed when parked Synergy exists alongside LGIT active file".to_owned());
+    }
+    if !restore_synergy_bt_store_in(&bt_store_dir)
+        || !bt_store_dir.join("bt_devices.xml").is_file()
+        || classify_bt_devices_xml(&std::fs::read(bt_store_dir.join("bt_devices.xml")).map_err(|e| e.to_string())?)
+            != FrontBtStoreKind::Synergy
+    {
+        return Err("restore_synergy_bt_store_in did not stash LGIT and restore parked Synergy XML".to_owned());
+    }
+
+    #[cfg(unix)]
+    {
+        let sys_bt = base.join("sys_bt");
+        std::fs::create_dir_all(&sys_bt).map_err(|e| e.to_string())?;
+        std::os::unix::fs::symlink("../../devices/virtual/tty/pts0/bluetooth/hci0", sys_bt.join("hci0"))
+            .map_err(|e| e.to_string())?;
+        std::os::unix::fs::symlink("../../devices/virtual/bluetooth/hci1", sys_bt.join("hci1"))
+            .map_err(|e| e.to_string())?;
+        std::os::unix::fs::symlink("../../devices/pci0000:00/usb1/bluetooth/hci2", sys_bt.join("hci2"))
+            .map_err(|e| e.to_string())?;
+        let missing_front = base.join("no-bt-front");
+        let no_tcu = list_front_hci_adapters_in(&sys_bt, &missing_front, false);
+        if !no_tcu.is_empty() {
+            return Err(format!("allow_virtual_tcu=false should exclude virtual/usb hcis, got {no_tcu:?}"));
+        }
+        let with_tcu = list_front_hci_adapters_in(&sys_bt, &missing_front, true);
+        if with_tcu != vec!["hci0".to_owned()] {
+            return Err(format!(
+                "allow_virtual_tcu=true must allow PTY hci0 while excluding vhci hci1 & usb hci2, got {with_tcu:?}"
+            ));
+        }
+    }
+
+    // 3. #21 bcmdhd single-channel SoftAP planner + #15 TCU VLAN 22 & SapPwd redaction
+    let bcm_phy_info = concat!(
+        "valid interface combinations:\n",
+        "\t * #{ managed } <= 2, #{ AP } <= 1, total <= 2, #channels <= 1\n",
+        "\t\t* 2437 MHz [6] (20.0 dBm)\n",
+        "\t\t* 5180 MHz [36] (20.0 dBm) (no IR)\n",
+        "\t\t* 5260 MHz [52] (20.0 dBm) (radar detection)\n",
+        "\t\t* 5745 MHz [149] (20.0 dBm)\n",
+        "\t\t* 5825 MHz [165] (disabled)\n",
+    );
+    let (max_ch, allowed) = parse_phy_capabilities(bcm_phy_info);
+    if max_ch != Some(1) || allowed != vec![2437, 5745] {
+        return Err(format!("unexpected bcmdhd phy parse: max_ch={max_ch:?} allowed={allowed:?}"));
+    }
+    if plan_softap_frequencies(Some(5745), true, &allowed) != vec![5745]
+        || plan_softap_frequencies(Some(2437), true, &allowed) != vec![2437]
+    {
+        return Err("single-channel bcmdhd SoftAP must lock strictly to wlan0 freq".to_owned());
+    }
+    let unassoc = plan_softap_frequencies(None, true, &allowed);
+    if unassoc.contains(&5180) || unassoc.contains(&5260) || unassoc.contains(&5825) || unassoc.first() != Some(&5745) {
+        return Err(format!("unassociated bcmdhd SoftAP picked restricted channel: {unassoc:?}"));
+    }
+    let vlan_ok = "wlan1  VID: 22\t REORDER_HDR: 1  dev->priv_flags: 1001\n         total frames received            0\nDevice: eth0\n";
+    let vlan_wrong_vid = "wlan1  VID: 10\t REORDER_HDR: 1\nDevice: eth0\n";
+    let vlan_wrong_dev = "wlan1  VID: 22\t REORDER_HDR: 1\nDevice: eth1\n";
+    if !parse_proc_net_vlan_is_tcu_sap(vlan_ok)
+        || parse_proc_net_vlan_is_tcu_sap(vlan_wrong_vid)
+        || parse_proc_net_vlan_is_tcu_sap(vlan_wrong_dev)
+    {
+        return Err("parse_proc_net_vlan_is_tcu_sap mismatch".to_owned());
+    }
+    let sap_redacted = redact_diag_line(r#"tcu SapPwd=SecretTcu123 {"sap_pwd": "AnotherSecret99"} ok=1"#);
+    if sap_redacted.contains("SecretTcu123") || sap_redacted.contains("AnotherSecret99") || !sap_redacted.contains("ok=1") {
+        return Err(format!("SapPwd leaked in diag redaction: {sap_redacted}"));
+    }
+    // Fresh install must NEVER start SoftAP / TCU ToggleSap(true) before wireless BT is enabled or a dongle is attached
+    {
+        let idle_probe = TeslaWirelessProbe {
+            tesla_bt_type: "qca-tcu".to_owned(),
+            oem_btd_running: true,
+            bluez_dbus_ready: false,
+            bluez_adapter_powered: false,
+            bluez_discoverable: false,
+            native_bluez_supported: true,
+            native_bluez_active: false,
+            native_bluez_overridden: false,
+            switching: false,
+            adapter_alias: None,
+            adapter_class: None,
+            vhci_available: false,
+            hci_adapters: Vec::new(),
+            usb_bt_dongles: Vec::new(),
+            serial_bt_ttys: Vec::new(),
+            wlan_iface: None,
+            wlan_ip: None,
+            wlan_ssid: None,
+            wlan_has_saved_passphrase: false,
+            summary_zh: String::new(),
+        };
+        let fresh_prefs = CarPlayPrefs::default();
+        if should_run_car_softap_given(&fresh_prefs, true, &idle_probe) {
+            return Err("fresh install must not auto-start SoftAP/TCU hotspot before wireless is enabled".to_owned());
+        }
+        let mut enabled_prefs = fresh_prefs.clone();
+        enabled_prefs.native_bluez_mode = true;
+        if !should_run_car_softap_given(&enabled_prefs, true, &idle_probe) {
+            return Err("enabled native_bluez_mode should allow SoftAP/TCU hotspot".to_owned());
+        }
+        let mut dongle_probe = idle_probe.clone();
+        dongle_probe.usb_bt_dongles.push("0a12:0001".to_owned());
+        if !should_run_car_softap_given(&fresh_prefs, true, &dongle_probe) {
+            return Err("attached USB BT dongle should allow SoftAP".to_owned());
+        }
+        let mut wired_prefs = enabled_prefs.clone();
+        wired_prefs.mode = "wired".to_owned();
+        if should_run_car_softap_given(&wired_prefs, true, &dongle_probe) {
+            return Err("mode=wired must never run SoftAP/TCU hotspot".to_owned());
+        }
+    }
+
+    // 4. #22 WiredHandshakeTracker: genuine PasswordProtected vs watchdog timeout vs MFi 0xAA01 rejection
+    {
+        let mut tr = WiredHandshakeTracker::new();
+        tr.observe_log("wired preflight: iPhone is locked (PasswordProtected)");
+        let (c1, _) = tr.classify_wired_status(&LinkStatus::Locked { retry_millis: 1000 });
+        if c1 != "IPHONE_LOCKED" {
+            return Err(format!("expected IPHONE_LOCKED on PasswordProtected, got {c1}"));
+        }
+
+        tr.observe_log("wired iAP2 CSM channel opened");
+        tr.observe_log("wired start: no AirPlay connection 12 s after carplay-start-session, as from a locked iPhone");
+        let (c2, _) = tr.classify_wired_status(&LinkStatus::Locked { retry_millis: 1000 });
+        if c2 != "WIRED_START_TIMEOUT" {
+            return Err(format!("expected WIRED_START_TIMEOUT on watchdog timeout, got {c2}"));
+        }
+
+        tr.observe_log("wired opening iPhone USB data paths");
+        tr.observe_log("wired iAP2 CSM channel opened");
+        tr.observe_log("iap2 mfi rx=0xaa00 request-certificate");
+        tr.observe_log("iap2 mfi tx=0xaa01 certificate bytes=908");
+        let (c3, _) = tr.classify_wired_status(&LinkStatus::Failed {
+            message: "CarPlay control ended".to_owned(),
+            retry_millis: 1000,
+        });
+        if c3 != "IAP2_MFI_REJECTED" {
+            return Err(format!("expected IAP2_MFI_REJECTED after 0xaa01 without 0xaa02, got {c3}"));
+        }
+    }
+
+    // 5. #23 QtCar GUI_appWindowStates parser, VoiceWindowRestoreTracker, and backlight sleep guard
+    let parsed_qml = parse_carplay_window_state(
+        "{Browser:{allowsMaximize:true,isMaximized:false},CarPlay:{allowsMaximize:true,isMaximized:false}}",
+        "CarPlay",
+    );
+    let parsed_json = parse_carplay_window_state(
+        r#"{"CarPlay":{"allowsMaximize":true,"isMaximized":true}}"#,
+        "CarPlay",
+    );
+    if parsed_qml != Some((true, false)) || parsed_json != Some((true, true)) {
+        return Err(format!("parse_carplay_window_state mismatch: qml={parsed_qml:?} json={parsed_json:?}"));
+    }
+    if !is_voice_overlay_active("true", "idle")
+        || !is_voice_overlay_active("false", "Listening")
+        || is_voice_overlay_active("false", "idle")
+    {
+        return Err("is_voice_overlay_active classification mismatch".to_owned());
+    }
+    {
+        let mut vt = VoiceWindowRestoreTracker::new();
+        let t0 = Instant::now();
+        // Fullscreen before voice -> voice shrinks to card -> voice ends -> auto-restores after 350ms
+        if vt.on_tick(Some(true), true, false, t0) {
+            return Err("unexpected restore while already maximized".to_owned());
+        }
+        if vt.on_tick(Some(false), true, true, t0 + Duration::from_secs(1)) {
+            return Err("must not restore while voice overlay is still active".to_owned());
+        }
+        if vt.on_tick(Some(false), true, false, t0 + Duration::from_millis(1_100)) {
+            return Err("must wait 350ms settle after voice ends".to_owned());
+        }
+        if !vt.on_tick(Some(false), true, false, t0 + Duration::from_millis(1_600)) {
+            return Err("expected auto-restore attempt 1 after voice ended and settled".to_owned());
+        }
+        // If QtCar dropped attempt 1 and window is still false, attempt 2 MUST fire after >=1500ms cooldown
+        if vt.on_tick(Some(false), true, false, t0 + Duration::from_millis(2_500)) {
+            return Err("attempt 2 fired before 1500ms cooldown".to_owned());
+        }
+        if !vt.on_tick(Some(false), true, false, t0 + Duration::from_millis(3_300)) {
+            return Err("expected auto-restore attempt 2 when window remained unmaximized".to_owned());
+        }
+        // Max 2 attempts: must NOT loop endlessly on attempt 3
+        if vt.on_tick(Some(false), true, false, t0 + Duration::from_millis(6_000)) {
+            return Err("unexpected 3rd auto-restore attempt beyond max 2".to_owned());
+        }
+        // Once maximized again, stays quiet
+        if vt.on_tick(Some(true), true, false, t0 + Duration::from_secs(7)) {
+            return Err("unexpected restore after window became maximized".to_owned());
+        }
+
+        // Manual card view -> voice -> voice ends -> must NOT force-maximize
+        let mut vt_card = VoiceWindowRestoreTracker::new();
+        let _ = vt_card.on_tick(Some(false), true, false, t0);
+        let _ = vt_card.on_tick(Some(false), true, true, t0 + Duration::from_secs(1));
+        if vt_card.on_tick(Some(false), true, false, t0 + Duration::from_secs(2)) {
+            return Err("manual card view must not be force-maximized after voice".to_owned());
+        }
+
+        // Active app switched away from CarPlay -> must NOT steal screen
+        let mut vt_other = VoiceWindowRestoreTracker::new();
+        let _ = vt_other.on_tick(Some(true), true, false, t0);
+        let _ = vt_other.on_tick(Some(false), true, true, t0 + Duration::from_secs(1));
+        if vt_other.on_tick(Some(false), false, false, t0 + Duration::from_secs(2)) {
+            return Err("must not restore fullscreen when active app is not CarPlay".to_owned());
+        }
+    }
+
+    let bl_dir = base.join("backlight/panel0");
+    std::fs::create_dir_all(&bl_dir).map_err(|e| e.to_string())?;
+    std::fs::write(bl_dir.join("bl_power"), "4\n").map_err(|e| e.to_string())?;
+    std::fs::write(bl_dir.join("brightness"), "0\n").map_err(|e| e.to_string())?;
+    if !is_display_sleeping_in(&base.join("backlight")) {
+        return Err("expected is_display_sleeping_in=true for bl_power=4".to_owned());
+    }
+    std::fs::write(bl_dir.join("bl_power"), "0\n").map_err(|e| e.to_string())?;
+    std::fs::write(bl_dir.join("brightness"), "120\n").map_err(|e| e.to_string())?;
+    if is_display_sleeping_in(&base.join("backlight")) {
+        return Err("expected is_display_sleeping_in=false for awake panel".to_owned());
+    }
+
+    Ok(())
+}
+
 /// Runs the CLI `--self-test` verifying Wired (`NcmNetStack`), Wireless (`OsNetStack`),
 /// kernel-bypass `RawPacketMdns` under port 5353 `EADDRINUSE` conflict, corrupt pairrecord
 /// self-heal, wired-priority phase arbitration, media sink reset, diag redaction,
-/// shared Wi-Fi prefs, S3 Bluetooth hooks, paired-phone guards, and `1.0.21` version invariants.
+/// shared Wi-Fi prefs, S3 Bluetooth hooks, paired-phone guards, hardware I2C MFi, v1.0.22
+/// regressions (#15/#18/#20/#21/#22/#23), and `1.0.22` version invariants.
 pub fn run_cli_selftest() -> Result<String, String> {
-    if VERSION != "1.0.21" {
-        return Err(format!("expected carplay-d VERSION 1.0.21, got {VERSION}"));
+    if VERSION != "1.0.22" {
+        return Err(format!("expected carplay-d VERSION 1.0.22, got {VERSION}"));
     }
     selftest_diag_redaction().map_err(|e| format!("diag redaction selftest failed: {e}"))?;
     selftest_pair_records().map_err(|e| format!("pairrecord selftest failed: {e}"))?;
@@ -1238,13 +1796,15 @@ pub fn run_cli_selftest() -> Result<String, String> {
     selftest_bt_power_script_patching().map_err(|e| format!("bt-power patch selftest failed: {e}"))?;
     selftest_s3_resume_detector().map_err(|e| format!("s3 resume detector selftest failed: {e}"))?;
     selftest_known_phones_and_bt_guards().map_err(|e| format!("known phones/bt guards selftest failed: {e}"))?;
+    selftest_hardware_i2c_mfi().map_err(|e| format!("hardware i2c mfi selftest failed: {e}"))?;
+    selftest_v1022_regressions().map_err(|e| format!("v1.0.22 regressions selftest failed: {e}"))?;
     let wired_frames = run_single_loopback(true).map_err(|e| format!("wired loopback failed: {e}"))?;
     let wireless_frames = run_single_loopback(false).map_err(|e| format!("wireless loopback failed: {e}"))?;
     crate::media_ws::selftest_audio_pipeline().map_err(|e| format!("audio pipeline selftest failed: {e}"))?;
     crate::mdns_tesla::run_mdns_conflict_selftest().map_err(|e| format!("raw mdns conflict selftest failed: {e}"))?;
     crate::car_ap::selftest_dhcp_packet().map_err(|e| format!("routerless dhcp selftest failed: {e}"))?;
     Ok(format!(
-        "CARPLAY_SELFTEST_OK ver={VERSION} wired=pass({wired_frames}f) wireless=pass({wireless_frames}f) pairrecord=selfheal arbiter=wired-prio media=gen-reset audio=aac+lpcm mdns5353=pass dhcp=routerless sharedwifi=pass s3bt=pass btphones=pass mfi=ecdsa-p256 hid=2finger"
+        "CARPLAY_SELFTEST_OK ver={VERSION} wired=pass({wired_frames}f) wireless=pass({wireless_frames}f) pairrecord=selfheal arbiter=wired-prio media=gen-reset audio=aac+lpcm+mic mdns5353=pass dhcp=routerless sharedwifi=pass s3bt=pass btphones=pass hwmfi=i2c-p256 v1022=pass mfi=ecdsa-p256 hid=2finger"
     ))
 }
 
@@ -1253,8 +1813,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn version_is_1_0_21() {
-        assert_eq!(VERSION, "1.0.21");
+    fn version_is_1_0_22() {
+        assert_eq!(VERSION, "1.0.22");
+    }
+
+    #[test]
+    fn v1022_bt_softap_wired_and_window_regressions() {
+        assert_eq!(selftest_v1022_regressions(), Ok(()));
+    }
+
+    #[test]
+    fn hardware_i2c_mfi_bus_filter_wake_and_p256_verify() {
+        assert_eq!(selftest_hardware_i2c_mfi(), Ok(()));
     }
 
     #[test]

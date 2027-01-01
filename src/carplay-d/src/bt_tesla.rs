@@ -49,6 +49,24 @@ const AGENT_PATH: &str = "/org/plaidbox/carplay/agent";
 const BT_TYPE_STAGE_PATH: &str = "/run/appstore/bt-type-bluez";
 const BT_POWER_MCU_STAGE_PATH: &str = "/run/appstore/bt-power-mcu-bluez";
 const BT_POWER_TCU_STAGE_PATH: &str = "/run/appstore/bt-power-tcu-bluez";
+const BT_XPIN_LIST_PATH: &str = "/run/appstore/front-bt.xpin";
+const BT_APPARMOR_PROFILE_PATH: &str = "/run/appstore/front-bt.complain.profile";
+const XPIN_CONTROL_PATH: &str = "/sys/kernel/security/xpin/control";
+const XPIN_ENFORCE_PATH: &str = "/sys/kernel/security/xpin/enforce";
+/// `_IOW('X', 0x01, unsigned int)` = `(1 << 30) | (4 << 16) | ('X' << 8) | 1` = `0x40045801`.
+pub(crate) const XPIN_IOC_ADD_EXCEPTIONS: u32 = 0x4004_5801;
+pub(crate) const TCU_APPARMOR_HELPERS: [&str; 4] = [
+    "/usr/bin/btattach",
+    "/usr/bin/bt-power-tcu",
+    "/usr/bin/bttcuctl",
+    "/usr/bin/bt-reset",
+];
+const BT_FRONT_STORE_DIR: &str = "/var/lib/btd";
+const BT_FRONT_STORE_ACTIVE: &str = "bt_devices.xml";
+const BT_FRONT_STORE_BACKUP: &str = "bt_devices_bak.xml";
+const BT_FRONT_STORE_PARKED: &str = ".plaidbox-synergy-bt_devices.xml";
+pub const HFP_AG_UUID_STR: &str = "0000111f-0000-1000-8000-00805f9b34fb";
+pub const HFP_HF_UUID_STR: &str = "0000111e-0000-1000-8000-00805f9b34fb";
 const BT_S3_SUSPENDED_FLAG: &str = "/run/appstore/bt-s3-suspended";
 const BT_WOKE_MARKER: &str = "/run/appstore/services/carplay.native/bt_woke";
 const BT_POWER_FLOCK_PATH: &str = "/var/run/bt-power";
@@ -582,28 +600,756 @@ pub fn has_native_bluez_bind_mounts() -> bool {
         || is_mountpoint("/usr/bin/bt-power-tcu")
 }
 
-fn list_uart_hci_adapters() -> Vec<String> {
+fn is_tcu_bt_platform() -> bool {
+    Path::new("/sys/bus/platform/devices/TCU0001:00").exists()
+}
+
+pub(crate) fn list_front_hci_adapters_in(
+    sys_bt_dir: &Path,
+    bt_front_path: &Path,
+    allow_virtual_tcu: bool,
+) -> Vec<String> {
     let mut out = Vec::new();
-    let Ok(rd) = fs::read_dir("/sys/class/bluetooth") else {
+    let front_name = fs::read_to_string(bt_front_path)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| s.starts_with("hci") && sys_bt_dir.join(s).exists());
+    if let Some(ref f) = front_name {
+        out.push(f.clone());
+    }
+    let Ok(rd) = fs::read_dir(sys_bt_dir) else {
         return out;
     };
+    let mut rest = Vec::new();
     for e in rd.flatten() {
         let Some(name) = e.file_name().to_str().map(str::to_owned) else {
             continue;
         };
-        if !name.starts_with("hci") {
+        if !name.starts_with("hci") || front_name.as_deref() == Some(name.as_str()) {
             continue;
         }
         let target = fs::read_link(e.path())
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
-        if target.contains("/virtual/") || target.contains("/usb") {
+        if target.contains("/usb") || target.contains("/virtual/bluetooth/") {
             continue;
         }
-        out.push(name);
+        if target.contains("/virtual/") && !allow_virtual_tcu {
+            continue;
+        }
+        rest.push(name);
     }
-    out.sort();
+    rest.sort();
+    out.extend(rest);
     out
+}
+
+fn list_uart_hci_adapters() -> Vec<String> {
+    list_front_hci_adapters_in(
+        Path::new("/sys/class/bluetooth"),
+        Path::new("/var/run/btd/bt-front"),
+        is_tcu_bt_platform() && !VHCI_RUNNING.load(Ordering::Acquire),
+    )
+}
+
+fn write_file_nofollow_mode(path: &Path, content: &[u8], mode: u32) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            let _ = fs::remove_file(path);
+        }
+    }
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(mode)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| format!("open {} failed: {e}", path.display()))?;
+    f.write_all(content)
+        .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+        .map_err(|e| format!("chmod {} failed: {e}", path.display()))?;
+    Ok(())
+}
+
+pub(crate) fn build_xpin_exceptions_list(paths: &[&str]) -> String {
+    let mut out = String::from("## XPin Exceptions List\n");
+    for p in paths {
+        if !p.is_empty() {
+            out.push_str(p);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+pub(crate) fn build_apparmor_complain_profile(binary_path: &str) -> String {
+    format!("profile {binary_path} flags=(complain) {{\n}}\n")
+}
+
+/// Registers staged RAM executables with Tesla 2026.26.300.12+ kernel XPin exceptions via
+/// `ioctl(cfd, XPIN_IOC_ADD_EXCEPTIONS, &lfd)`. Returns `true` on success or on kernels without XPin.
+fn register_xpin_exceptions(paths: &[&str]) -> bool {
+    let existing: Vec<&str> = paths
+        .iter()
+        .copied()
+        .filter(|p| Path::new(p).exists())
+        .collect();
+    if existing.is_empty() {
+        return true;
+    }
+    let c_ctrl = match std::ffi::CString::new(XPIN_CONTROL_PATH) {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    let cfd = unsafe { libc::open(c_ctrl.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    if cfd < 0 {
+        let err = io::Error::last_os_error();
+        return err.raw_os_error() == Some(libc::ENOENT);
+    }
+    let _ctrl_guard = unsafe { OwnedFd::from_raw_fd(cfd) };
+
+    let list_text = build_xpin_exceptions_list(&existing);
+    if write_file_nofollow_mode(Path::new(BT_XPIN_LIST_PATH), list_text.as_bytes(), 0o600).is_err() {
+        return false;
+    }
+    let c_list = match std::ffi::CString::new(BT_XPIN_LIST_PATH) {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    let lfd = unsafe {
+        libc::open(
+            c_list.as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+        )
+    };
+    if lfd < 0 {
+        return false;
+    }
+    let _list_guard = unsafe { OwnedFd::from_raw_fd(lfd) };
+    let mut fd_arg: libc::c_uint = lfd as libc::c_uint;
+    let rc = unsafe {
+        libc::ioctl(
+            cfd,
+            XPIN_IOC_ADD_EXCEPTIONS as libc::Ioctl,
+            &mut fd_arg as *mut libc::c_uint,
+        )
+    };
+    if rc == 0 {
+        return true;
+    }
+    let errno = io::Error::last_os_error().raw_os_error();
+    matches!(errno, Some(libc::EINPROGRESS) | Some(libc::EALREADY))
+}
+
+fn try_disable_xpin_enforce_fallback() -> bool {
+    let c_path = match std::ffi::CString::new(XPIN_ENFORCE_PATH) {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return false;
+    }
+    let _guard = unsafe { OwnedFd::from_raw_fd(fd) };
+    let n = unsafe { libc::write(fd, b"0\n".as_ptr().cast(), 2) };
+    n == 2
+}
+
+/// Returns true ONLY when an AppArmor policy file actually defines a profile header for `helper`
+/// (e.g. `profile /usr/bin/btattach ... {`, `profile btattach /usr/bin/btattach ... {`, or
+/// `/usr/bin/btattach ... {`), strictly ignoring exec transition rules like `/usr/bin/btattach px,`.
+pub(crate) fn apparmor_file_defines_profile_for(txt: &str, helper: &str) -> bool {
+    for raw_line in txt.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() || line.ends_with(',') || !line.contains('{') {
+            continue;
+        }
+        let header = line.split('{').next().unwrap_or("").trim();
+        if header.is_empty() || header.contains("->") {
+            continue;
+        }
+        let mut tokens = header.split_whitespace();
+        let Some(first) = tokens.next() else {
+            continue;
+        };
+        if first.trim_matches('"') == helper {
+            return true;
+        }
+        if first == "profile" {
+            if let Some(second) = tokens.next() {
+                if second.trim_matches('"') == helper {
+                    return true;
+                }
+                if let Some(third) = tokens.next()
+                    && third.trim_matches('"') == helper
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Restores stock AppArmor profiles for the 4 TCU helper binaries on abort or rollback and
+/// removes temporary `/run/appstore/front-bt.{complain.profile,xpin}` staging files.
+fn restore_tcu_helpers_apparmor_profiles() {
+    let _ = fs::remove_file(BT_APPARMOR_PROFILE_PATH);
+    let _ = fs::remove_file(BT_XPIN_LIST_PATH);
+    if !Path::new("/sys/kernel/security/apparmor").exists()
+        || !Path::new("/sbin/apparmor_parser").exists()
+    {
+        return;
+    }
+    let aa_dir = Path::new("/etc/apparmor.d");
+    for helper in TCU_APPARMOR_HELPERS {
+        let mut reloaded = false;
+        let flat = helper.trim_start_matches('/').replace('/', ".");
+        let direct = aa_dir.join(&flat);
+        if direct.is_file() {
+            if let Some(p) = direct.to_str() {
+                reloaded = run_cmd_quiet("/sbin/apparmor_parser", &["-r", "-T", "-K", p]);
+            }
+        }
+        if !reloaded && let Ok(rd) = fs::read_dir(aa_dir) {
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                if let Ok(txt) = fs::read_to_string(&path)
+                    && apparmor_file_defines_profile_for(&txt, helper)
+                    && let Some(p) = path.to_str()
+                {
+                    if run_cmd_quiet("/sbin/apparmor_parser", &["-r", "-T", "-K", p]) {
+                        reloaded = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !reloaded {
+            // If no stock AppArmor file existed for this helper, remove the temporary complain profile
+            let prof = build_apparmor_complain_profile(helper);
+            if write_file_nofollow_mode(Path::new(BT_APPARMOR_PROFILE_PATH), prof.as_bytes(), 0o600).is_ok() {
+                let _ = run_cmd_quiet("/sbin/apparmor_parser", &["-R", BT_APPARMOR_PROFILE_PATH]);
+                let _ = fs::remove_file(BT_APPARMOR_PROFILE_PATH);
+            }
+        }
+    }
+}
+
+/// Switches ONLY the 4 TCU helper binaries (`btattach`, `bt-power-tcu`, `bttcuctl`, `bt-reset`)
+/// to AppArmor complain mode so `bluez-tcu` can read bind-mounted `/usr/bin/bt-type` and open
+/// `/dev/ttyBtTcu`. NEVER touches `btd`, `bluetoothd`, `btd-helper`, or `obexd` (an empty
+/// complain profile would strip their D-Bus permissions!).
+fn ensure_tcu_helpers_apparmor_complain() -> bool {
+    if !Path::new("/sys/kernel/security/apparmor").exists()
+        || !Path::new("/sbin/apparmor_parser").exists()
+    {
+        return true;
+    }
+    for helper in TCU_APPARMOR_HELPERS {
+        if !Path::new(helper).exists() {
+            continue;
+        }
+        let prof = build_apparmor_complain_profile(helper);
+        if write_file_nofollow_mode(Path::new(BT_APPARMOR_PROFILE_PATH), prof.as_bytes(), 0o600).is_err() {
+            restore_tcu_helpers_apparmor_profiles();
+            return false;
+        }
+        if !run_cmd_quiet(
+            "/sbin/apparmor_parser",
+            &["-r", "-T", "-K", BT_APPARMOR_PROFILE_PATH],
+        ) {
+            restore_tcu_helpers_apparmor_profiles();
+            return false;
+        }
+    }
+    true
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FrontBtStoreKind {
+    Absent,
+    Synergy,
+    SynergyEmpty,
+    Lgit,
+    Unknown,
+}
+
+pub(crate) fn classify_bt_devices_xml(prefix: &[u8]) -> FrontBtStoreKind {
+    let Ok(s) = std::str::from_utf8(prefix) else {
+        return FrontBtStoreKind::Unknown;
+    };
+    let mut rest = s;
+    while let Some(pos) = rest.find('<') {
+        rest = &rest[pos + 1..];
+        if rest.starts_with('?') {
+            if let Some(end) = rest.find("?>") {
+                rest = &rest[end + 2..];
+                continue;
+            }
+            return FrontBtStoreKind::Unknown;
+        }
+        if rest.starts_with("!--") {
+            if let Some(end) = rest.find("-->") {
+                rest = &rest[end + 3..];
+                continue;
+            }
+            return FrontBtStoreKind::Unknown;
+        }
+        if rest.starts_with('!') {
+            return FrontBtStoreKind::Unknown;
+        }
+        let tag_len = rest
+            .find(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
+            .unwrap_or(rest.len());
+        let tag = &rest[..tag_len];
+        return match tag {
+            "bt_devices" => {
+                // Distinguish a genuinely populated Synergy store from an empty `<bt_devices/>` or
+                // `<bt_devices></bt_devices>` stub written by OEM `btd` on boot before carplay-d runs.
+                // Fail safe: anything truncated or containing child elements/text is `Synergy`.
+                let after_tag = &rest[tag_len..];
+                let Some(gt_pos) = after_tag.find('>') else {
+                    return FrontBtStoreKind::Synergy;
+                };
+                if after_tag[..gt_pos].trim_end().ends_with('/') {
+                    return FrontBtStoreKind::SynergyEmpty;
+                }
+                let mut body = &after_tag[gt_pos + 1..];
+                loop {
+                    body = body.trim_start();
+                    if body.starts_with("<!--") {
+                        if let Some(end) = body.find("-->") {
+                            body = &body[end + 3..];
+                            continue;
+                        }
+                        return FrontBtStoreKind::Synergy;
+                    }
+                    if body.starts_with("<?") {
+                        if let Some(end) = body.find("?>") {
+                            body = &body[end + 2..];
+                            continue;
+                        }
+                        return FrontBtStoreKind::Synergy;
+                    }
+                    if let Some(after_close) = body.strip_prefix("</bt_devices") {
+                        let next = after_close.trim_start();
+                        if next.starts_with('>') {
+                            return FrontBtStoreKind::SynergyEmpty;
+                        }
+                    }
+                    return FrontBtStoreKind::Synergy;
+                }
+            }
+            "X_CYPRESS_COM_BluetoothAdapter" => FrontBtStoreKind::Lgit,
+            _ => FrontBtStoreKind::Unknown,
+        };
+    }
+    FrontBtStoreKind::Unknown
+}
+
+fn renameat2_noreplace(dirfd: libc::c_int, from: &str, to: &str) -> bool {
+    const RENAME_NOREPLACE: libc::c_uint = 1;
+    let Ok(c_from) = std::ffi::CString::new(from) else {
+        return false;
+    };
+    let Ok(c_to) = std::ffi::CString::new(to) else {
+        return false;
+    };
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            dirfd,
+            c_from.as_ptr(),
+            dirfd,
+            c_to.as_ptr(),
+            RENAME_NOREPLACE,
+        )
+    };
+    rc == 0
+}
+
+fn inspect_store_file(dir_path: &Path, name: &str) -> FrontBtStoreKind {
+    let p = dir_path.join(name);
+    let Ok(meta) = fs::symlink_metadata(&p) else {
+        return FrontBtStoreKind::Absent;
+    };
+    if !meta.file_type().is_file() {
+        return FrontBtStoreKind::Unknown;
+    }
+    let Ok(mut f) = fs::File::open(&p) else {
+        return FrontBtStoreKind::Unknown;
+    };
+    let mut buf = [0u8; 4096];
+    let n = std::io::Read::read(&mut f, &mut buf).unwrap_or(0);
+    let kind = classify_bt_devices_xml(&buf[..n]);
+    // Conservative guard: never classify a >4KB file as an empty stub even if truncated.
+    if kind == FrontBtStoreKind::SynergyEmpty && meta.len() > buf.len() as u64 {
+        FrontBtStoreKind::Synergy
+    } else {
+        kind
+    }
+}
+
+/// Atomically parks OEM Synergy `/var/lib/btd/bt_devices.xml` to `.plaidbox-synergy-bt_devices.xml`
+/// via `renameat2(RENAME_NOREPLACE)` before starting `btd` in `bluez-*` mode, preventing Tesla's
+/// LGIT migration from wiping the owner's Synergy Bluetooth pairings. Keeps the Synergy file
+/// safely parked throughout `bluez-*` mode (including across S3 wakes) until rollback/OEM boot.
+pub(crate) fn park_synergy_bt_store_in(dir: &Path) -> bool {
+    const BT_FRONT_STORE_EMPTY_STASH: &str = ".plaidbox-empty-synergy-bt_devices.xml";
+    if !dir.is_dir() {
+        return true;
+    }
+    let Ok(c_dir) = std::ffi::CString::new(dir.to_string_lossy().as_bytes()) else {
+        return false;
+    };
+    let dirfd = unsafe {
+        libc::open(
+            c_dir.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+        )
+    };
+    if dirfd < 0 {
+        return false;
+    }
+    let _guard = unsafe { OwnedFd::from_raw_fd(dirfd) };
+    if unsafe { libc::flock(dirfd, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return false;
+    }
+    if dir.join(BT_FRONT_STORE_BACKUP).exists() {
+        return false;
+    }
+    if dir.join(BT_FRONT_STORE_PARKED).exists() {
+        // Already parked: safe if active file is absent or BlueZ/LGIT; if OEM `btd` wrote an empty
+        // `<bt_devices/>` stub during boot before carplay-d started, safely stash that empty stub
+        // aside without touching the parked pairings; still refuse if a populated Synergy store exists.
+        return match inspect_store_file(dir, BT_FRONT_STORE_ACTIVE) {
+            FrontBtStoreKind::Absent | FrontBtStoreKind::Lgit => true,
+            FrontBtStoreKind::SynergyEmpty => {
+                let stash_path = dir.join(BT_FRONT_STORE_EMPTY_STASH);
+                let _ = fs::remove_file(&stash_path);
+                let ok = renameat2_noreplace(dirfd, BT_FRONT_STORE_ACTIVE, BT_FRONT_STORE_EMPTY_STASH);
+                if ok {
+                    unsafe { libc::fsync(dirfd) };
+                }
+                ok
+            }
+            FrontBtStoreKind::Synergy | FrontBtStoreKind::Unknown => false,
+        };
+    }
+    match inspect_store_file(dir, BT_FRONT_STORE_ACTIVE) {
+        FrontBtStoreKind::Absent => true,
+        FrontBtStoreKind::Synergy | FrontBtStoreKind::SynergyEmpty => {
+            let ok = renameat2_noreplace(dirfd, BT_FRONT_STORE_ACTIVE, BT_FRONT_STORE_PARKED);
+            if ok {
+                unsafe { libc::fsync(dirfd) };
+            }
+            ok
+        }
+        FrontBtStoreKind::Lgit | FrontBtStoreKind::Unknown => true,
+    }
+}
+
+pub(crate) fn restore_synergy_bt_store_in(dir: &Path) -> bool {
+    const BT_FRONT_STORE_LGIT_STASH: &str = ".plaidbox-lgit-bt_devices.xml";
+    const BT_FRONT_STORE_EMPTY_STASH: &str = ".plaidbox-empty-synergy-bt_devices.xml";
+    if !dir.is_dir() {
+        return true;
+    }
+    let Ok(c_dir) = std::ffi::CString::new(dir.to_string_lossy().as_bytes()) else {
+        return false;
+    };
+    let dirfd = unsafe {
+        libc::open(
+            c_dir.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+        )
+    };
+    if dirfd < 0 {
+        return false;
+    }
+    let _guard = unsafe { OwnedFd::from_raw_fd(dirfd) };
+    if unsafe { libc::flock(dirfd, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return false;
+    }
+    if !dir.join(BT_FRONT_STORE_PARKED).exists() {
+        return true;
+    }
+    if dir.join(BT_FRONT_STORE_ACTIVE).exists() {
+        // Safely stash an LGIT store or an empty OEM `<bt_devices/>` boot stub aside so the parked
+        // OEM Synergy pairings can be restored; never overwrite a populated Synergy/unknown store!
+        match inspect_store_file(dir, BT_FRONT_STORE_ACTIVE) {
+            FrontBtStoreKind::Lgit => {
+                let stash_path = dir.join(BT_FRONT_STORE_LGIT_STASH);
+                let _ = fs::remove_file(&stash_path);
+                if !renameat2_noreplace(dirfd, BT_FRONT_STORE_ACTIVE, BT_FRONT_STORE_LGIT_STASH) {
+                    return false;
+                }
+            }
+            FrontBtStoreKind::SynergyEmpty => {
+                let stash_path = dir.join(BT_FRONT_STORE_EMPTY_STASH);
+                let _ = fs::remove_file(&stash_path);
+                if !renameat2_noreplace(dirfd, BT_FRONT_STORE_ACTIVE, BT_FRONT_STORE_EMPTY_STASH) {
+                    return false;
+                }
+            }
+            FrontBtStoreKind::Absent => {}
+            FrontBtStoreKind::Synergy | FrontBtStoreKind::Unknown => return false,
+        }
+    }
+    let ok = renameat2_noreplace(dirfd, BT_FRONT_STORE_PARKED, BT_FRONT_STORE_ACTIVE);
+    if ok {
+        unsafe { libc::fsync(dirfd) };
+    }
+    ok
+}
+
+/// Restores a parked Synergy `/var/lib/btd/.plaidbox-synergy-bt_devices.xml` on startup when the
+/// vehicle has booted back into OEM Synergy (`!is_native_front_bluez()`), e.g. after an ungraceful reboot.
+pub fn recover_parked_synergy_store_if_oem() {
+    if !is_native_front_bluez() && !has_native_bluez_bind_mounts() {
+        let dir = Path::new(BT_FRONT_STORE_DIR);
+        if dir.join(BT_FRONT_STORE_PARKED).exists() {
+            let _ = run_sv(&["stop", "btd"]);
+            let _ = restore_synergy_bt_store_in(dir);
+            let _ = run_sv(&["start", "btd"]);
+        }
+    }
+}
+
+fn determine_native_bluez_target(current_bt_type: &str) -> Option<&'static str> {
+    if current_bt_type == "qca-tcu" || current_bt_type == "bluez-tcu" {
+        return Some("bluez-tcu");
+    }
+    if current_bt_type == "qca" || current_bt_type == "bluez-qca" {
+        return Some("bluez-qca");
+    }
+    if is_tcu_bt_platform() {
+        return Some("bluez-tcu");
+    }
+    if Path::new("/sys/bus/platform/devices/BTQC6595:00").exists() {
+        return Some("bluez-qca");
+    }
+    None
+}
+
+fn front_bt_target_files_present(target: &str) -> bool {
+    let common = [
+        "/usr/bin/bt-type",
+        "/usr/bin/btattach",
+        "/etc/sv/btd/run",
+        "/etc/sv/btattach/run",
+    ];
+    if !common.iter().all(|p| Path::new(p).exists()) {
+        return false;
+    }
+    match target {
+        "bluez-tcu" => [
+            "/sys/bus/platform/devices/TCU0001:00",
+            "/usr/bin/bt-power-tcu",
+            "/etc/sv/bt-tunnel/run",
+            "/etc/sandbox.d/vars/btd.bluez.tcu.vars",
+            "/etc/sandbox.d/vars/btattach.tcu.vars",
+        ]
+        .iter()
+        .all(|p| Path::new(p).exists()),
+        "bluez-qca" => [
+            "/sys/bus/platform/devices/BTQC6595:00",
+            "/usr/bin/bt-power-mcu",
+        ]
+        .iter()
+        .all(|p| Path::new(p).exists()),
+        _ => false,
+    }
+}
+
+fn read_live_bt_type() -> String {
+    Command::new("/usr/bin/bt-type")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .unwrap_or_default()
+}
+
+fn clear_bluez_service_allow_list_if_needed_sync() {
+    let Some(sock) = system_dbus_socket_path() else {
+        return;
+    };
+    let Some(adapter_path) = first_bluez_adapter_path_sync() else {
+        return;
+    };
+    let Ok(out) = Command::new("/usr/bin/dbus-send")
+        .env("DBUS_SYSTEM_BUS_ADDRESS", format!("unix:path={sock}"))
+        .args([
+            "--system",
+            "--reply-timeout=2000",
+            "--dest=org.bluez",
+            "--type=method_call",
+            "--print-reply",
+            &adapter_path,
+            "org.freedesktop.DBus.Properties.Get",
+            "string:org.bluez.AdminPolicyStatus1",
+            "string:ServiceAllowList",
+        ])
+        .output()
+    else {
+        return;
+    };
+    if !out.status.success() {
+        return;
+    }
+    let txt = String::from_utf8_lossy(&out.stdout);
+    // Only clear if an allow-list with at least one UUID entry is restricting CarPlay/iAP2
+    if txt.contains("string \"") {
+        let _ = Command::new("/usr/bin/dbus-send")
+            .env("DBUS_SYSTEM_BUS_ADDRESS", format!("unix:path={sock}"))
+            .args([
+                "--system",
+                "--reply-timeout=2000",
+                "--dest=org.bluez",
+                "--type=method_call",
+                "--print-reply",
+                &adapter_path,
+                "org.bluez.AdminPolicySet1.SetServiceAllowList",
+                "array:string:",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+/// Temporarily disconnects Bluetooth HFP audio profiles (`0000111f-...` / `0000111e-...`) on
+/// connected paired iPhones via typed `zbus` ObjectManager + `org.bluez.Device1.DisconnectProfile`
+/// while CarPlay is streaming over car audio (`!tesla_bt_audio_bypass`) so iOS routes Siri / Amap /
+/// WeChat microphone capture to CarPlay (`plug:speechrec`) rather than an idle Bluetooth HFP link.
+/// Returns the exact `(device_object_path, uuid)` pairs disconnected so restore reconnects them cleanly.
+pub fn release_connected_hfp_profiles_sync(rt: &tokio::runtime::Handle) -> Vec<(String, String)> {
+    let fut = async {
+        let Ok(conn) = open_system_dbus().await else {
+            return Vec::new();
+        };
+        let Ok(om) = zbus::fdo::ObjectManagerProxy::builder(&conn)
+            .destination("org.bluez")
+            .and_then(|b| b.path("/"))
+            .map(|b| b.build())
+        else {
+            return Vec::new();
+        };
+        let Ok(om) = om.await else {
+            return Vec::new();
+        };
+        let Ok(Ok(objects)) =
+            tokio::time::timeout(Duration::from_millis(2_000), om.get_managed_objects()).await
+        else {
+            return Vec::new();
+        };
+
+        let mut targets: Vec<(String, Vec<&'static str>)> = Vec::new();
+        for (obj_path, ifaces) in objects {
+            let Some(dev_props) = ifaces.get("org.bluez.Device1") else {
+                continue;
+            };
+            let connected = dev_props
+                .get("Connected")
+                .and_then(|v| bool::try_from(v).ok())
+                .unwrap_or(false);
+            let paired = dev_props
+                .get("Paired")
+                .and_then(|v| bool::try_from(v).ok())
+                .unwrap_or(false);
+            if !connected || !paired {
+                continue;
+            }
+            let uuids: Vec<String> = dev_props
+                .get("UUIDs")
+                .and_then(|v| Vec::<String>::try_from(v.clone()).ok())
+                .unwrap_or_default();
+            let mut matched = Vec::new();
+            for candidate in [HFP_AG_UUID_STR, HFP_HF_UUID_STR] {
+                if uuids.iter().any(|u| u.eq_ignore_ascii_case(candidate)) {
+                    matched.push(candidate);
+                }
+            }
+            if !matched.is_empty() {
+                targets.push((obj_path.as_str().to_owned(), matched));
+            }
+        }
+
+        let mut released = Vec::new();
+        for (dev_path, uuids) in targets {
+            for uuid in uuids {
+                let res = tokio::time::timeout(
+                    Duration::from_millis(1_500),
+                    conn.call_method(
+                        Some("org.bluez"),
+                        dev_path.as_str(),
+                        Some("org.bluez.Device1"),
+                        "DisconnectProfile",
+                        &(uuid,),
+                    ),
+                )
+                .await;
+                if matches!(res, Ok(Ok(_))) {
+                    released.push((dev_path.clone(), uuid.to_owned()));
+                }
+            }
+        }
+        released
+    };
+
+    if tokio::runtime::Handle::try_current().is_ok() {
+        let rt_c = rt.clone();
+        std::thread::spawn(move || rt_c.block_on(fut))
+            .join()
+            .unwrap_or_default()
+    } else {
+        rt.block_on(fut)
+    }
+}
+
+pub fn restore_hfp_profiles_sync(rt: &tokio::runtime::Handle, entries: &[(String, String)]) {
+    if entries.is_empty() {
+        return;
+    }
+    let items: Vec<(String, String)> = entries.to_vec();
+    let fut = async move {
+        let Ok(conn) = open_system_dbus().await else {
+            return;
+        };
+        for (dev_path, uuid) in items {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(1_500),
+                conn.call_method(
+                    Some("org.bluez"),
+                    dev_path.as_str(),
+                    Some("org.bluez.Device1"),
+                    "ConnectProfile",
+                    &(uuid.as_str(),),
+                ),
+            )
+            .await;
+        }
+    };
+
+    if tokio::runtime::Handle::try_current().is_ok() {
+        let rt_c = rt.clone();
+        let _ = std::thread::spawn(move || rt_c.block_on(fut)).join();
+    } else {
+        rt.block_on(fut);
+    }
 }
 
 fn is_proc_running(comm: &str) -> bool {
@@ -883,11 +1629,49 @@ pub(crate) fn patch_bt_power_script(orig: &str, is_tcu: bool) -> Option<String> 
     Some(out)
 }
 
+/// Prepares a patched `bt-power-{mcu,tcu}` script on tmpfs (`0755`, `O_NOFOLLOW`) WITHOUT mounting
+/// yet so it can be registered atomically alongside `bt-type-bluez` in `XPIN_IOC_ADD_EXCEPTIONS`.
+fn prepare_bt_power_stage(target: &str, stage_path: &str, is_tcu: bool) -> bool {
+    if !Path::new(target).exists() {
+        return false;
+    }
+    if is_mountpoint(target) {
+        let already_v117 = fs::read_to_string(target)
+            .map(|s| s.contains("--bt-pre-off") && s.contains("--bt-post-wake"))
+            .unwrap_or(false);
+        if already_v117 {
+            return Path::new(stage_path).exists();
+        }
+        let _ = run_cmd_quiet("/bin/umount", &["-l", target]);
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    let Ok(orig) = fs::read_to_string(target) else {
+        return false;
+    };
+    let Some(patched) = patch_bt_power_script(&orig, is_tcu) else {
+        return false;
+    };
+    let _ = fs::create_dir_all("/run/appstore");
+    write_file_nofollow_mode(Path::new(stage_path), patched.as_bytes(), 0o755).is_ok()
+}
+
+fn bind_staged_bt_power(target: &str, stage_path: &str) {
+    if !Path::new(target).exists() || !Path::new(stage_path).exists() || is_mountpoint(target) {
+        return;
+    }
+    // Verify shell syntax of staged script before bind-mounting over stock bt-power-*
+    let sh_bin = if Path::new("/bin/bash").exists() { "/bin/bash" } else { "/bin/sh" };
+    if !run_cmd_quiet(sh_bin, &["-n", stage_path]) {
+        return;
+    }
+    let _ = run_cmd_quiet("/bin/mount", &["--bind", stage_path, target])
+        || run_cmd_quiet("mount", &["--bind", stage_path, target]);
+}
+
 fn stage_and_bind_one_bt_power(target: &str, stage_path: &str, is_tcu: bool) {
     if !Path::new(target).exists() {
         return;
     }
-    // Upgrade any legacy v1.0.16 bind mount that lacks our `--bt-post-wake` hook
     if is_mountpoint(target) {
         let already_v117 = fs::read_to_string(target)
             .map(|s| s.contains("--bt-pre-off") && s.contains("--bt-post-wake"))
@@ -895,21 +1679,13 @@ fn stage_and_bind_one_bt_power(target: &str, stage_path: &str, is_tcu: bool) {
         if already_v117 {
             return;
         }
-        let _ = run_cmd_quiet("/bin/umount", &["-l", target]);
-        std::thread::sleep(Duration::from_millis(80));
     }
-    let Ok(orig) = fs::read_to_string(target) else {
-        return;
-    };
-    let Some(patched) = patch_bt_power_script(&orig, is_tcu) else {
-        return;
-    };
-    let _ = fs::create_dir_all("/run/appstore");
-    if fs::write(stage_path, patched).is_ok()
-        && fs::set_permissions(stage_path, fs::Permissions::from_mode(0o755)).is_ok()
-    {
-        let _ = run_cmd_quiet("/bin/mount", &["--bind", stage_path, target])
-            || run_cmd_quiet("mount", &["--bind", stage_path, target]);
+    if prepare_bt_power_stage(target, stage_path, is_tcu) {
+        let xpin_ok = register_xpin_exceptions(&[BT_TYPE_STAGE_PATH, stage_path])
+            || try_disable_xpin_enforce_fallback();
+        if xpin_ok {
+            bind_staged_bt_power(target, stage_path);
+        }
     }
 }
 
@@ -1385,7 +2161,17 @@ pub fn probe_tesla_wireless() -> TeslaWirelessProbe {
 }
 
 fn rollback_native_bluez_inner() -> Result<(), String> {
-    let detach_res = safe_detach_hci_while_powered();
+    let is_tcu = is_tcu_bt_platform();
+    let detach_res = if is_tcu {
+        // On TCU (`qca-tcu`/`bluez-tcu`), NEVER `bt-power cycle` or stop `qtcar-bluetooth`
+        // before unmounting; unmounting `/usr/bin/bt-type` and restarting `btd` cleanly restores
+        // OEM Synergy without wiping the warm QCA7605 RAM patch.
+        let _ = run_sv(&["stop", "btd"]);
+        Ok(())
+    } else {
+        safe_detach_hci_while_powered()
+    };
+
     for target in ["/usr/bin/bt-power-mcu", "/usr/bin/bt-power-tcu", "/usr/bin/bt-type"] {
         for _ in 0..5 {
             if !is_mountpoint(target) {
@@ -1400,7 +2186,13 @@ fn rollback_native_bluez_inner() -> Result<(), String> {
     let _ = fs::remove_file(BT_POWER_MCU_STAGE_PATH);
     let _ = fs::remove_file(BT_POWER_TCU_STAGE_PATH);
     let _ = fs::remove_file(BT_S3_SUSPENDED_FLAG);
-    if detach_res.is_ok() {
+    restore_tcu_helpers_apparmor_profiles();
+    let _ = restore_synergy_bt_store_in(Path::new(BT_FRONT_STORE_DIR));
+
+    if is_tcu {
+        let _ = run_sv(&["restart", "btd"]);
+        let _ = run_sv(&["restart", "qtcar-bluetooth"]);
+    } else if detach_res.is_ok() {
         let _ = run_bt_power_with_retry("cycle", Duration::from_secs(12));
         let _ = run_sv(&["start", "qtcar-bluetooth"]);
     }
@@ -1426,6 +2218,7 @@ fn bring_up_native_bluez_locked(force_cycle: bool) -> Result<String, String> {
         && has_bluez_adapter_sync()
         && ensure_bluez_adapter_powered_sync()
     {
+        clear_bluez_service_allow_list_if_needed_sync();
         stage_and_bind_bt_power_scripts();
         let alias = pre
             .adapter_alias
@@ -1449,50 +2242,179 @@ fn bring_up_native_bluez_locked(force_cycle: bool) -> Result<String, String> {
         ));
     }
 
-    // Safely detach any existing UART hci0 while powered ON before power-cycling QCA6595/TCU.
-    safe_detach_hci_while_powered()?;
+    let target = if stock_already_bluez {
+        "bluez"
+    } else {
+        match determine_native_bluez_target(&pre.tesla_bt_type) {
+            Some(t) => t,
+            None => {
+                return Err(format!(
+                    "无法识别原车蓝牙目标栈 ({})，跳过切栈以保护原车蓝牙",
+                    pre.tesla_bt_type
+                ));
+            }
+        }
+    };
+    let is_tcu_target = target == "bluez-tcu";
 
-    let _ = fs::remove_file("/var/run/btd/bt-front");
-    let _ = fs::remove_file(BT_S3_SUSPENDED_FLAG);
+    if need_bt_type_override && !front_bt_target_files_present(target) {
+        return Err(format!(
+            "当前固件缺少 {target} 所需系统组件，跳过切栈以保护原车蓝牙"
+        ));
+    }
 
     if need_bt_type_override {
         let _ = fs::create_dir_all("/run/appstore");
-        let script = concat!(
-            "#!/bin/sh\n",
-            "if [ -f /usr/bin/is-tcu-available ] && is-tcu-available; then\n",
-            "    MODEM_TYPE=$(modem-type)\n",
-            "    case \"$MODEM_TYPE\" in\n",
-            "        tcu) echo bluez-tcu ;;\n",
-            "        *)   echo qca-\"$MODEM_TYPE\" ;;\n",
-            "    esac\n",
-            "else\n",
-            "    if [ -d /sys/bus/platform/devices/BTQC6595:00 ]; then\n",
-            "        echo bluez-qca\n",
-            "    else\n",
-            "        echo bluez-bcm\n",
-            "    fi\n",
-            "fi\n"
-        );
-        fs::write(BT_TYPE_STAGE_PATH, script)
+        // Zero-dependency bt-type override script: never invokes external binaries inside sandboxed btd/btattach
+        let script = format!("#!/bin/sh\necho {target}\n");
+        write_file_nofollow_mode(Path::new(BT_TYPE_STAGE_PATH), script.as_bytes(), 0o755)
             .map_err(|e| format!("写入内存蓝牙切换脚本失败: {e}"))?;
-        fs::set_permissions(BT_TYPE_STAGE_PATH, fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("设置脚本执行权限失败: {e}"))?;
+
+        // Stage bt-power-{mcu,tcu} scripts BEFORE calling `register_xpin_exceptions` so all staged
+        // executables are registered together in a single XPin exceptions list before any bind mount.
+        let _ = prepare_bt_power_stage("/usr/bin/bt-power-mcu", BT_POWER_MCU_STAGE_PATH, false);
+        let _ = prepare_bt_power_stage("/usr/bin/bt-power-tcu", BT_POWER_TCU_STAGE_PATH, true);
+
+        let _ = register_xpin_exceptions(&[
+            BT_TYPE_STAGE_PATH,
+            BT_POWER_MCU_STAGE_PATH,
+            BT_POWER_TCU_STAGE_PATH,
+        ]);
 
         if !is_bt_type_bind_mounted() {
             let mounted = run_cmd_quiet("/bin/mount", &["--bind", BT_TYPE_STAGE_PATH, "/usr/bin/bt-type"])
                 || run_cmd_quiet("mount", &["--bind", BT_TYPE_STAGE_PATH, "/usr/bin/bt-type"]);
             if !mounted {
-                let _ = rollback_native_bluez_inner();
-                return Err("内存挂载 /usr/bin/bt-type 失败（已恢复原厂蓝牙栈）".to_owned());
+                let _ = fs::remove_file(BT_TYPE_STAGE_PATH);
+                let _ = fs::remove_file(BT_POWER_MCU_STAGE_PATH);
+                let _ = fs::remove_file(BT_POWER_TCU_STAGE_PATH);
+                let _ = fs::remove_file(BT_XPIN_LIST_PATH);
+                return Err("内存挂载 /usr/bin/bt-type 失败（原厂蓝牙未受影响）".to_owned());
             }
         }
-        stage_and_bind_bt_power_scripts();
+
+        // Verify `/usr/bin/bt-type` actually executes and returns `target` under kernel XPin!
+        let mut live_type = read_live_bt_type();
+        if live_type != target {
+            let _ = try_disable_xpin_enforce_fallback();
+            live_type = read_live_bt_type();
+        }
+        if live_type != target {
+            for _ in 0..5 {
+                if !is_mountpoint("/usr/bin/bt-type") {
+                    break;
+                }
+                let _ = run_cmd_quiet("/bin/umount", &["-l", "/usr/bin/bt-type"]);
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            let _ = fs::remove_file(BT_TYPE_STAGE_PATH);
+            let _ = fs::remove_file(BT_POWER_MCU_STAGE_PATH);
+            let _ = fs::remove_file(BT_POWER_TCU_STAGE_PATH);
+            let _ = fs::remove_file(BT_XPIN_LIST_PATH);
+            return Err(format!(
+                "挂载 /usr/bin/bt-type 后 XPin 拦截生效（实际输出「{live_type}」，期望「{target}」），已安全撤销未触碰原车蓝牙"
+            ));
+        }
+
+        // On `bluez-tcu` ONLY, set the 4 TCU helper profiles to complain mode AFTER confirming XPin
+        // & bind-mount succeeded. NEVER replace btd, bluetoothd, btd-helper, or obexd AppArmor profiles!
+        if is_tcu_target && !ensure_tcu_helpers_apparmor_complain() {
+            let _ = rollback_native_bluez_inner();
+            return Err("TCU 蓝牙辅助程序 AppArmor complain 策略加载失败，已回滚恢复原厂蓝牙".to_owned());
+        }
+    }
+
+    if is_tcu_target {
+        // Branch A: `bluez-tcu` (Model 3 Highland / Juniper / Y L with TCU0001:00)
+        // 1. NEVER call `bt-power cycle` (wipes warm QCA7605 RAM patch 0x4d41 while TCU btattach uses plain H4!)
+        // 2. Keep `qtcar-bluetooth` running so it follows `btd` owner change smoothly
+        // 3. Stop `btd` -> park Synergy `bt_devices.xml` (stays parked while in bluez-tcu!) -> bind `bt-power-tcu` -> start `btd`!
+        let _ = run_sv(&["stop", "btd"]);
+        let _ = fs::remove_file("/var/run/btd/bt-front");
+        let _ = fs::remove_file(BT_S3_SUSPENDED_FLAG);
+        if !park_synergy_bt_store_in(Path::new(BT_FRONT_STORE_DIR)) {
+            let _ = rollback_native_bluez_inner();
+            return Err("保护原车 Synergy 蓝牙配对库 (/var/lib/btd/bt_devices.xml) 失败，已回滚恢复原厂蓝牙".to_owned());
+        }
+        if need_bt_type_override {
+            bind_staged_bt_power("/usr/bin/bt-power-tcu", BT_POWER_TCU_STAGE_PATH);
+        }
+
+        let _ = run_sv(&["start", "btd"]);
+
+        let mut found_hci: Option<String> = None;
+        let mut adapter_ready = false;
+        for step in 0..60 {
+            let list = list_front_hci_adapters_in(
+                Path::new("/sys/class/bluetooth"),
+                Path::new("/var/run/btd/bt-front"),
+                true,
+            );
+            if let Some(first) = list.into_iter().next() {
+                found_hci = Some(first);
+            }
+            if found_hci.is_some() && check_bluez_dbus_sync() && has_bluez_adapter_sync() {
+                adapter_ready = true;
+                break;
+            }
+            if step == 16 && found_hci.is_some() && !check_bluez_dbus_sync() {
+                let _ = run_sv(&["start", "bluetoothd"]);
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+
+        if !adapter_ready {
+            let _ = rollback_native_bluez_inner();
+            return Err(format!(
+                "TCU 原车蓝牙 ({target}) 15 秒内未完成 BlueZ 接管（hci={:?}，已自动回滚恢复原厂蓝牙）",
+                found_hci
+            ));
+        }
+
+        let _ = ensure_bluez_adapter_powered_sync();
+        clear_bluez_service_allow_list_if_needed_sync();
+        restore_bluez_companion_services();
+        let _ = run_sv(&["start", "qtcar-bluetooth"]);
+
+        let post = probe_tesla_wireless();
+        let hci_name = found_hci.unwrap_or_else(|| "hci0".to_owned());
+        let alias_note = post
+            .adapter_alias
+            .as_deref()
+            .map(|a| format!("，车机蓝牙名「{a}」"))
+            .unwrap_or_default();
+        return Ok(format!(
+            "已开启 TCU 原车蓝牙零外设无线模式 ({} / {hci_name}{alias_note})，请在特斯拉原厂蓝牙菜单或 iPhone CarPlay 车载配对连接",
+            post.tesla_bt_type
+        ));
+    }
+
+    // Branch B: Direct-UART `bluez-qca` (`BTQC6595:00`) or stock `bluez`
+    // Safely detach any existing UART hci0 while powered ON before power-cycling QCA6595.
+    if let Err(e) = safe_detach_hci_while_powered() {
+        let _ = rollback_native_bluez_inner();
+        return Err(e);
+    }
+
+    let _ = fs::remove_file("/var/run/btd/bt-front");
+    let _ = fs::remove_file(BT_S3_SUSPENDED_FLAG);
+    if !park_synergy_bt_store_in(Path::new(BT_FRONT_STORE_DIR)) {
+        let _ = rollback_native_bluez_inner();
+        return Err("保护原车 Synergy 蓝牙配对库 (/var/lib/btd/bt_devices.xml) 失败，已回滚恢复原厂蓝牙".to_owned());
+    }
+    if need_bt_type_override {
+        bind_staged_bt_power("/usr/bin/bt-power-mcu", BT_POWER_MCU_STAGE_PATH);
+        bind_staged_bt_power("/usr/bin/bt-power-tcu", BT_POWER_TCU_STAGE_PATH);
     }
 
     let _ = run_bt_power_with_retry("cycle", Duration::from_secs(12));
 
     let mut found_hci: Option<String> = None;
     for step in 0..60 {
+        if step == 10 && found_hci.is_none() {
+            // Ensure btd/btattach gets nudged on firmwares where bt-power cycle alone does not start btd
+            let _ = run_sv(&["up", "btd"]);
+        }
         let list = list_uart_hci_adapters();
         if let Some(first) = list.into_iter().next() {
             found_hci = Some(first.clone());
@@ -1538,6 +2460,7 @@ fn bring_up_native_bluez_locked(force_cycle: bool) -> Result<String, String> {
     }
 
     let _ = ensure_bluez_adapter_powered_sync();
+    clear_bluez_service_allow_list_if_needed_sync();
     restore_bluez_companion_services();
     let _ = run_sv(&["up", "btd"]);
     let _ = run_sv(&["start", "qtcar-bluetooth"]);
@@ -1657,47 +2580,77 @@ pub fn cli_bt_pre_off(reason: &str) -> i32 {
 /// Bounded to <= 14s total wall time so `/var/run/bt-power` `flock 200` can never hang.
 pub fn cli_bt_post_wake() -> i32 {
     let hard_deadline = Instant::now() + Duration::from_secs(14);
-    let mut found_hci: Option<String> = None;
-    let hci_deadline = Instant::now() + Duration::from_secs(7);
-    let mut step = 0u32;
-    while Instant::now() < hci_deadline && Instant::now() < hard_deadline {
-        let list = list_uart_hci_adapters();
-        if let Some(first) = list.into_iter().next() {
-            found_hci = Some(first.clone());
-            let front_ok = fs::read_to_string("/var/run/btd/bt-front")
-                .map(|s| !s.trim().is_empty())
-                .unwrap_or(false);
-            if front_ok {
-                break;
-            }
-            if step >= 8 {
-                let _ = fs::create_dir_all("/var/run/btd");
-                let _ = fs::write("/var/run/btd/bt-front", format!("{first}\n"));
-                let _ = run_cmd_quiet("/bin/chown", &["bt:bt", "/var/run/btd/bt-front"]);
-                break;
-            }
-        }
-        step += 1;
-        std::thread::sleep(Duration::from_millis(250));
-    }
+    let _ = park_synergy_bt_store_in(Path::new(BT_FRONT_STORE_DIR));
 
-    if found_hci.is_some() && Instant::now() < hard_deadline {
-        std::thread::sleep(Duration::from_millis(2200));
-        let _ = run_sv(&["start", "bluetoothd"]);
+    if is_tcu_bt_platform() {
+        // On TCU (`bluez-tcu`), `btd` is what spawns `btattach` on `/dev/ttyBtTcu` -> PTY `hci*`.
+        // Start `btd` FIRST while Synergy XML is parked, then wait for PTY `hci*` + BlueZ D-Bus!
+        let _ = run_sv(&["up", "btd"]);
+        let mut step = 0u32;
         while Instant::now() < hard_deadline {
-            std::thread::sleep(Duration::from_millis(250));
-            if check_bluez_dbus_sync() && has_bluez_adapter_sync() {
+            let list = list_front_hci_adapters_in(
+                Path::new("/sys/class/bluetooth"),
+                Path::new("/var/run/btd/bt-front"),
+                true,
+            );
+            if !list.is_empty() && check_bluez_dbus_sync() && has_bluez_adapter_sync() {
+                let _ = ensure_bluez_adapter_powered_sync();
+                clear_bluez_service_allow_list_if_needed_sync();
                 break;
             }
+            if step == 12 && !list.is_empty() && !check_bluez_dbus_sync() {
+                let _ = run_sv(&["start", "bluetoothd"]);
+            }
+            step += 1;
+            std::thread::sleep(Duration::from_millis(250));
         }
-        if Instant::now() < hard_deadline {
-            let _ = ensure_bluez_adapter_powered_sync();
+        restore_bluez_companion_services();
+        let _ = run_sv(&["up", "qtcar-bluetooth"]);
+    } else {
+        let mut found_hci: Option<String> = None;
+        let hci_deadline = Instant::now() + Duration::from_secs(7);
+        let mut step = 0u32;
+        while Instant::now() < hci_deadline && Instant::now() < hard_deadline {
+            let list = list_uart_hci_adapters();
+            if let Some(first) = list.into_iter().next() {
+                found_hci = Some(first.clone());
+                let front_ok = fs::read_to_string("/var/run/btd/bt-front")
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false);
+                if front_ok {
+                    break;
+                }
+                if step >= 8 {
+                    let _ = fs::create_dir_all("/var/run/btd");
+                    let _ = fs::write("/var/run/btd/bt-front", format!("{first}\n"));
+                    let _ = run_cmd_quiet("/bin/chown", &["bt:bt", "/var/run/btd/bt-front"]);
+                    break;
+                }
+            }
+            step += 1;
+            std::thread::sleep(Duration::from_millis(250));
         }
+
+        if found_hci.is_some() && Instant::now() < hard_deadline {
+            std::thread::sleep(Duration::from_millis(2200));
+            let _ = run_sv(&["start", "bluetoothd"]);
+            while Instant::now() < hard_deadline {
+                std::thread::sleep(Duration::from_millis(250));
+                if check_bluez_dbus_sync() && has_bluez_adapter_sync() {
+                    break;
+                }
+            }
+            if Instant::now() < hard_deadline {
+                let _ = ensure_bluez_adapter_powered_sync();
+                clear_bluez_service_allow_list_if_needed_sync();
+            }
+        }
+
+        restore_bluez_companion_services();
+        let _ = run_sv(&["up", "btd"]);
+        let _ = run_sv(&["up", "qtcar-bluetooth"]);
     }
 
-    restore_bluez_companion_services();
-    let _ = run_sv(&["up", "btd"]);
-    let _ = run_sv(&["up", "qtcar-bluetooth"]);
     let _ = fs::remove_file(BT_S3_SUSPENDED_FLAG);
     let _ = fs::create_dir_all("/run/appstore/services/carplay.native");
     let now = std::time::SystemTime::now()
@@ -1717,6 +2670,13 @@ pub fn cli_bt_rollback() -> i32 {
         let _ = rollback_native_bluez_inner();
     } else {
         let _ = fs::remove_file(BT_S3_SUSPENDED_FLAG);
+        restore_tcu_helpers_apparmor_profiles();
+        let dir = Path::new(BT_FRONT_STORE_DIR);
+        if dir.join(BT_FRONT_STORE_PARKED).exists() {
+            let _ = run_sv(&["stop", "btd"]);
+            let _ = restore_synergy_bt_store_in(dir);
+            let _ = run_sv(&["start", "btd"]);
+        }
     }
     0
 }

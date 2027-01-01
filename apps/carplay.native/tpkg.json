@@ -3,7 +3,7 @@
   "app_id": "carplay.native",
   "name": "PlaidBox 原生 CarPlay",
   "launcher_title_ascii": "CarPlay",
-  "summary": "纯软件离线 MFi 零盒子 Apple CarPlay：支持车机自建 5GHz 专属热点（ve-cp0 双频并发 + 无网关 DHCP 保留手机 5G 上网）与共享 Wi-Fi 双模式切换 + 原车蓝牙零外设无线（含 S3 休眠唤醒自愈）+ 手套箱 USB 即插即用、1920×1200 16:10 60fps 满屏与原车音响直出。",
+  "summary": "原车硬件 MFi 免证书直连 + 离线 MFi 双模零盒子 Apple CarPlay：支持车机自建 5GHz 专属热点（ve-cp0 双频并发无网关 DHCP）、TCU 原厂热点与共享 Wi-Fi 无线通道 + 原车蓝牙零外设无线（含 S3 休眠唤醒自愈）+ 手套箱 USB 即插即用、1920×1200 60fps 满屏与原车音响直出。",
   "category": "tools",
   "type": "webapp",
   "surfaces": [
@@ -17,7 +17,7 @@
     "subtitle_off": "CarPlay 后台引擎已暂停（0 占用）",
     "default_enabled": true
   },
-  "version": "1.0.21",
+  "version": "1.0.22",
   "glyph": "CP",
   "color": "linear-gradient(135deg,#3e6ae1,#1d4ed8)",
   "permission_level": "L4",
@@ -36,11 +36,12 @@
     "allowed_domains": [],
     "cgroup_memory_mb": 512
   },
-  "changelog": "v1.0.21 深度修复外接 USB 蓝牙与 2026.14 固件无线配对兼容性（感谢 @morningstar-ski 贡献 PR #13）：1）修复 /dev/vhci 桥接线程内同步触发 HCIDEVUP 导致的自锁死问题，并动态追踪内核分配的真实 hci 序号（兼容 hci1+）；2）在 2026.14 隔离模式下通过 minijail0 -c 0x3400 赋予独立 bluetoothd 必需的 CAP_NET_ADMIN / CAP_NET_RAW 能力；3）新增配对后自动解除 BlueZ Blocked 标志并置 Trusted=true 的自愈逻辑，避免首次无线配对被拦截。",
+  "changelog": "v1.0.22 综合大更新（修复社区 #15/#18/#20/#21/#22/#23）：1）#15 新增原车板载 Apple MFi 3.0 硬件芯片自动探测与免证书开箱即用（仅安全探测 AMD MP2 I2C 总线 0x10，严格遵循 Auth 3.0 两阶段半双工读写与 P-256 自验，避开 Intel Atom DesignWare 总线），并新增 TCU 原厂热点（ConnmanDbus.ToggleSap / VLAN 22）原生无线桥接；2）#18 彻底修复 2026.26.300.12 TCU 车型（焕新 3/Y）原车蓝牙零外设 15 秒超时回滚（内核 XPin 白名单注册、仅 4 个 TCU 辅助程序 AppArmor complain 与退出还原、原子保护 Synergy bt_devices.xml、TCU 禁用 bt-power cycle 并支持 PTY hci*）；3）#20 修复 Intel Atom 300.12 CarPlay 麦克风无声（有线直走零开销 LPCM arecord plug:speechrec、无线走 GStreamer Opus 编码上行，并在投屏期间临时释放蓝牙 HFP 通话占道）；4）#21 修复 Model X/S HW4 Broadcom bcmdhd 单信道 5GHz 虚拟热点启动失败与 ve-cp0 删除 -EPERM；5）#22 移除触发 iPhone 05ac:1905 死锁的 0x52 wIndex=3 回退、自动 USBDEVFS_RESET 恢复 05ac:1905，并精准区分真实锁屏、握手超时与 MFi 0xAA01 证书拒签提示；6）#23 保持无顶栏满屏沉浸体验，新增原车语音结束自动恢复 CarPlay 全屏与卡片视图悬浮「全屏」按钮（遵循 PlaidBox#9 熄屏零 D-Bus 轮询静默）。",
   "compatibility": {
     "platforms": [
       "infoz",
-      "ice"
+      "ice",
+      "krk2e"
     ],
     "cpuid_dispatched_elf": true,
     "fw_min": "2024.14",
