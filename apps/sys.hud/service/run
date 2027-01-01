@@ -27,26 +27,70 @@ jq() {
             if [ ! -r "$f" ]; then echo "jq: error: Could not open file $f" >&2; return 2; fi
         done
         if [ "${#files[@]}" -eq 1 ]; then
-            if /bin/cat -- "${files[0]}" | /usr/bin/jq "${args[@]}" 9>&- | /bin/cat; then rc=0; else rc="${PIPESTATUS[1]:-1}"; [ "$rc" -ne 0 ] || rc=1; fi
+            if /bin/cat -- "${files[0]}" | /usr/bin/jq "${args[@]}" 6>&- 7>&- 8>&- 9>&- | /bin/cat; then rc=0; else rc="${PIPESTATUS[1]:-1}"; [ "$rc" -ne 0 ] || rc=1; fi
         else
-            if { for f in "${files[@]}"; do /bin/cat -- "$f"; printf '\n'; done; } | /usr/bin/jq "${args[@]}" 9>&- | /bin/cat; then rc=0; else rc="${PIPESTATUS[1]:-1}"; [ "$rc" -ne 0 ] || rc=1; fi
+            if { for f in "${files[@]}"; do /bin/cat -- "$f"; printf '\n'; done; } | /usr/bin/jq "${args[@]}" 6>&- 7>&- 8>&- 9>&- | /bin/cat; then rc=0; else rc="${PIPESTATUS[1]:-1}"; [ "$rc" -ne 0 ] || rc=1; fi
         fi
     elif [ "$has_null_in" -eq 1 ]; then
-        if printf '' | /usr/bin/jq "${args[@]}" 9>&- | /bin/cat; then rc=0; else rc="${PIPESTATUS[1]:-1}"; [ "$rc" -ne 0 ] || rc=1; fi
+        if printf '' | /usr/bin/jq "${args[@]}" 6>&- 7>&- 8>&- 9>&- | /bin/cat; then rc=0; else rc="${PIPESTATUS[1]:-1}"; [ "$rc" -ne 0 ] || rc=1; fi
     else
-        if /bin/cat | /usr/bin/jq "${args[@]}" 9>&- | /bin/cat; then rc=0; else rc="${PIPESTATUS[1]:-1}"; [ "$rc" -ne 0 ] || rc=1; fi
+        if /bin/cat | /usr/bin/jq "${args[@]}" 6>&- 7>&- 8>&- 9>&- | /bin/cat; then rc=0; else rc="${PIPESTATUS[1]:-1}"; [ "$rc" -ne 0 ] || rc=1; fi
     fi
     return "$rc"
 }
 
 DATA_DIR="/opt/games/var/Plugin.sys.hud"
 CFG_FILE="$DATA_DIR/style.json"
+SVC_DIR="/run/appstore/services/sys.hud"
+CFG_STAMP="$SVC_DIR/cfg.stamp"
 SB_FILE="/run/appstore/statusbar/sys.hud.json"
-mkdir -p "$DATA_DIR" /run/appstore/statusbar
+mkdir -p "$DATA_DIR" "$SVC_DIR" /run/appstore/statusbar
 
 if [ ! -s "$CFG_FILE" ]; then
     printf '{"theme":"auto","display_mode":"full","label":"CPU","radius":16}\n' > "$CFG_FILE"
 fi
+
+# Pure-Bash zero-fork fail-open display-off / loadshed detector
+is_vehicle_display_sleeping() {
+    local rdir="${PLAIDBOX_RUNSVDIR_DIR:-/run/runit/runsvdir}"
+    local cur="$rdir/current"
+    if [ -e "$cur" ]; then
+        if [[ "$cur" -ef "$rdir/loadshed" ]] || \
+           [[ "$cur" -ef "$rdir/lowpower" ]] || \
+           [[ "$cur" -ef "$rdir/sentry" ]]; then
+            return 0
+        fi
+    fi
+    local bdir="${PLAIDBOX_BACKLIGHT_DIR:-/sys/class/backlight}"
+    [ -d "$bdir" ] || return 1
+    local found=0 any_on=0 d pwr bri
+    for d in "$bdir"/*; do
+        [ -d "$d" ] || continue
+        pwr=""
+        bri=""
+        [ -r "$d/bl_power" ] && read -r pwr < "$d/bl_power" 2>/dev/null || true
+        [[ "$pwr" =~ ^-?[0-9]+$ ]] || pwr=""
+        [ -r "$d/actual_brightness" ] && read -r bri < "$d/actual_brightness" 2>/dev/null || true
+        [[ "$bri" =~ ^-?[0-9]+$ ]] || bri=""
+        if [ -z "$bri" ] && [ -r "$d/brightness" ]; then
+            read -r bri < "$d/brightness" 2>/dev/null || true
+            [[ "$bri" =~ ^-?[0-9]+$ ]] || bri=""
+        fi
+        if [ -z "$pwr" ] && [ -z "$bri" ]; then
+            continue
+        fi
+        found=$((found + 1))
+        if [ -z "$bri" ]; then
+            [ "${pwr:-0}" -eq 0 ] 2>/dev/null && any_on=1
+        elif [ "${pwr:-0}" -eq 0 ] 2>/dev/null && [ "$bri" -gt 0 ] 2>/dev/null; then
+            any_on=1
+        fi
+    done
+    if [ "$found" -gt 0 ] && [ "$any_on" -eq 0 ]; then
+        return 0
+    fi
+    return 1
+}
 
 read_cpu() {
     awk '/^cpu / {idle=$5+$6; total=0; for(i=2;i<=NF;i++) total+=$i; print idle, total; exit}' /proc/stat 2>/dev/null || echo "0 1"
@@ -60,7 +104,8 @@ read_temp_c() {
     local f v best=0
     for f in /sys/class/hwmon/hwmon*/temp1_input /sys/class/thermal/thermal_zone*/temp; do
         [ -r "$f" ] || continue
-        v="$(cat "$f" 2>/dev/null | tr -dc '0-9' || true)"
+        read -r v < "$f" 2>/dev/null || v=""
+        v="${v//[^0-9]/}"
         if [ -n "$v" ] && [ "$v" -gt 1000 ] && [ "$v" -lt 130000 ]; then
             v=$((v / 1000))
         fi
@@ -75,13 +120,66 @@ read_temp_c() {
     fi
 }
 
+theme="auto"
+dmode="full"
+lbl="CPU"
+rad="16"
+load_style_cfg() {
+    if [ -s "$CFG_FILE" ]; then
+        local _t="" _m="" _l="" _r=""
+        IFS=$'\t' read -r _t _m _l _r < <(jq -r '[(.theme // "auto"), (.display_mode // "full"), (.label // "CPU"), ((.radius // 16)|tostring)] | @tsv' "$CFG_FILE" 2>/dev/null || printf 'auto\tfull\tCPU\t16\n') || true
+        theme="${_t:-auto}"
+        dmode="${_m:-full}"
+        lbl="${_l:-CPU}"
+        rad="${_r:-16}"
+        [[ "$rad" =~ ^[0-9]+$ ]] || rad="16"
+        touch -r "$CFG_FILE" "$CFG_STAMP" 2>/dev/null || : > "$CFG_STAMP" 2>/dev/null || true
+    fi
+}
+
+load_style_cfg
 read -r prev_idle prev_tot <<< "$(read_cpu)"
 prev_rx="$(read_rx_bytes)"
+was_sleeping=0
+last_sb_sig=""
 
-echo "[sys.hud] Headless statusbar-only telemetry started (pid=$$)"
+# Zero-fork pure-Bash timer fd (avoids spawning /bin/sleep during screen-off quiet mode)
+SLEEP_FIFO="$SVC_DIR/.sleep.fifo"
+SLEEP_FD_OK=0
+rm -f "$SLEEP_FIFO" 2>/dev/null || true
+if mkfifo "$SLEEP_FIFO" 2>/dev/null && exec 7<>"$SLEEP_FIFO" 2>/dev/null; then
+    SLEEP_FD_OK=1
+    rm -f "$SLEEP_FIFO" 2>/dev/null || true
+fi
+zf_sleep() {
+    if [ "$SLEEP_FD_OK" -eq 1 ]; then
+        read -r -t "$1" _ <&7 2>/dev/null || true
+    else
+        sleep "$1"
+    fi
+}
+
+echo "[sys.hud] Headless statusbar-only telemetry v1.2.2 started (pid=$$)"
 
 while true; do
-    sleep 2
+    if is_vehicle_display_sleeping; then
+        was_sleeping=1
+        zf_sleep 3
+        continue
+    fi
+
+    sample_sec=2
+    if [ "$was_sleeping" -eq 1 ]; then
+        was_sleeping=0
+        read -r prev_idle prev_tot <<< "$(read_cpu)"
+        prev_rx="$(read_rx_bytes)"
+        last_sb_sig=""
+        sample_sec=1
+        zf_sleep 1
+    else
+        zf_sleep 2
+    fi
+
     read -r cur_idle cur_tot <<< "$(read_cpu)"
     cur_rx="$(read_rx_bytes)"
 
@@ -94,7 +192,7 @@ while true; do
 
     drx=$((cur_rx - prev_rx))
     if [ "$drx" -lt 0 ]; then drx=0; fi
-    kbps=$(( drx / 2048 ))
+    kbps=$(( drx / (sample_sec * 1024) ))
     if [ "$kbps" -ge 1024 ]; then
         spd_txt="$(awk -v k="$kbps" 'BEGIN{printf "%.1fM/s", k/1024.0}')"
     else
@@ -114,10 +212,9 @@ while true; do
     elif [ "$cpu_pct" -ge 50 ]; then dot="amber"
     fi
 
-    theme="$(jq -r '.theme // "auto"' "$CFG_FILE" 2>/dev/null || echo "auto")"
-    dmode="$(jq -r '.display_mode // "full"' "$CFG_FILE" 2>/dev/null || echo "full")"
-    lbl="$(jq -r '.label // "CPU"' "$CFG_FILE" 2>/dev/null || echo "CPU")"
-    rad="$(jq -r '.radius // 16' "$CFG_FILE" 2>/dev/null || echo 16)"
+    if [ ! -f "$CFG_STAMP" ] || [[ "$CFG_FILE" -nt "$CFG_STAMP" ]] || [[ "$CFG_STAMP" -nt "$CFG_FILE" ]]; then
+        load_style_cfg
+    fi
 
     if [ -n "$temp_txt" ]; then
         det="${cpu_pct}% · ${temp_txt} · ↓${spd_txt}"
@@ -127,11 +224,15 @@ while true; do
         sub="CPU ${cpu_pct}% · ${mem_txt} · ↓${spd_txt}"
     fi
 
-    tmp="${SB_FILE}.tmp.$$"
-    jq -n --arg id "sys.hud" --arg lbl "$lbl" --arg det "$det" \
-          --arg tit "顶栏算力与网速微胶囊" --arg sub "$sub" \
-          --arg dot "$dot" --arg theme "$theme" --arg dmode "$dmode" \
-          --argjson rad "$rad" --arg ts "$(date -Iseconds)" \
-          '{app_id:$id, label:$lbl, detail:$det, title:$tit, subtitle:$sub, dot:$dot, online:true, theme:$theme, display_mode:$dmode, radius:$rad, show_dot:true, anchor:"auto_left", updated_at:$ts}' > "$tmp"
-    mv -f "$tmp" "$SB_FILE"
+    sb_sig="${lbl}|${det}|${sub}|${dot}|${theme}|${dmode}|${rad}"
+    if [ "$sb_sig" != "$last_sb_sig" ] || [ ! -f "$SB_FILE" ]; then
+        tmp="${SB_FILE}.tmp.$$"
+        jq -n --arg id "sys.hud" --arg lbl "$lbl" --arg det "$det" \
+              --arg tit "顶栏算力与网速微胶囊" --arg sub "$sub" \
+              --arg dot "$dot" --arg theme "$theme" --arg dmode "$dmode" \
+              --argjson rad "$rad" --arg ts "$(date -Iseconds)" \
+              '{app_id:$id, label:$lbl, detail:$det, title:$tit, subtitle:$sub, dot:$dot, online:true, theme:$theme, display_mode:$dmode, radius:$rad, show_dot:true, anchor:"auto_left", updated_at:$ts}' > "$tmp"
+        mv -f "$tmp" "$SB_FILE"
+        last_sb_sig="$sb_sig"
+    fi
 done

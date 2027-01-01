@@ -9,7 +9,7 @@
   "surfaces": [
     "statusbar"
   ],
-  "version": "1.2.1",
+  "version": "1.2.2",
   "glyph": "顶栏",
   "color": "linear-gradient(135deg,#2563eb,#06b6d4)",
   "permission_level": "L4",
@@ -49,5 +49,5 @@
       "portrait"
     ]
   },
-  "changelog": "v1.2.1 适配实车 Tesla AppArmor (usr.bin.jq) 纯管道模式与 0 字节配置自愈，确保实车顶栏算力与温度微胶囊稳定刷新"
+  "changelog": "v1.2.2 新增锁车息屏/loadshed 零子进程静默模式（熄屏暂停采样与磁盘读取，亮屏自动秒醒刷新基线），缓存 style.json 避免高频读盘并仅在指标变化时写入顶栏 JSON，彻底解决 Intel Atom MCU2 无法休眠问题"
 }

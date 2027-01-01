@@ -1,7 +1,8 @@
 #!/bin/bash
-# tesla.toolbox L4 Companion Watchdog Daemon v1.1.0
+# tesla.toolbox L4 Companion Watchdog Daemon v1.2.3
 # Enforces persistent owner sshd, OTA pull blocker, keep-ice-alive lease,
 # persisted engineering/scene modes across reboots/S3/QtCar reloads, and topbar/switch state.
+# Fail-safe quiet mode during display-off / loadshed with zero-fork checks and instant wake.
 set -uo pipefail
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
 
@@ -10,46 +11,170 @@ HELPER="/opt/games/usr/appstore/webapps/tesla.toolbox/backend/helper.sh"
 CMD_FILE="/run/appstore/statusbar/tesla.toolbox.cmd"
 WAKE_FILE="$SVC_DIR/wake"
 S3_FILE="$SVC_DIR/s3_resume"
+DUE_FILE="$SVC_DIR/next_due_ts"
 
 mkdir -p "$SVC_DIR" /run/appstore/statusbar
 
-echo "[tesla.toolbox] Companion watchdog v1.1.0 started (pid=$$ ppid=$PPID)"
+# Pure-Bash zero-fork fail-open display-off / loadshed detector
+is_vehicle_display_sleeping() {
+    local rdir="${PLAIDBOX_RUNSVDIR_DIR:-/run/runit/runsvdir}"
+    local cur="$rdir/current"
+    if [ -e "$cur" ]; then
+        if [[ "$cur" -ef "$rdir/loadshed" ]] || \
+           [[ "$cur" -ef "$rdir/lowpower" ]] || \
+           [[ "$cur" -ef "$rdir/sentry" ]]; then
+            return 0
+        fi
+    fi
+    local bdir="${PLAIDBOX_BACKLIGHT_DIR:-/sys/class/backlight}"
+    [ -d "$bdir" ] || return 1
+    local found=0 any_on=0 d pwr bri
+    for d in "$bdir"/*; do
+        [ -d "$d" ] || continue
+        pwr=""
+        bri=""
+        [ -r "$d/bl_power" ] && read -r pwr < "$d/bl_power" 2>/dev/null || true
+        [[ "$pwr" =~ ^-?[0-9]+$ ]] || pwr=""
+        [ -r "$d/actual_brightness" ] && read -r bri < "$d/actual_brightness" 2>/dev/null || true
+        [[ "$bri" =~ ^-?[0-9]+$ ]] || bri=""
+        if [ -z "$bri" ] && [ -r "$d/brightness" ]; then
+            read -r bri < "$d/brightness" 2>/dev/null || true
+            [[ "$bri" =~ ^-?[0-9]+$ ]] || bri=""
+        fi
+        if [ -z "$pwr" ] && [ -z "$bri" ]; then
+            continue
+        fi
+        found=$((found + 1))
+        if [ -z "$bri" ]; then
+            [ "${pwr:-0}" -eq 0 ] 2>/dev/null && any_on=1
+        elif [ "${pwr:-0}" -eq 0 ] 2>/dev/null && [ "$bri" -gt 0 ] 2>/dev/null; then
+            any_on=1
+        fi
+    done
+    if [ "$found" -gt 0 ] && [ "$any_on" -eq 0 ]; then
+        return 0
+    fi
+    return 1
+}
+
+read_next_due_ts() {
+    local v="0"
+    if [ -r "$DUE_FILE" ]; then
+        read -r v < "$DUE_FILE" 2>/dev/null || v="0"
+    fi
+    [[ "$v" =~ ^[0-9]+$ ]] || v="0"
+    NEXT_DUE_TS="$v"
+}
+
+# Bash 3.2.57 (Tesla OS GPLv2 bash) lacks $EPOCHSECONDS; only call date +%s when needed
+NOW_EPOCH=0
+refresh_now_epoch() {
+    if [ -n "${EPOCHSECONDS:-}" ]; then
+        NOW_EPOCH="$EPOCHSECONDS"
+    else
+        NOW_EPOCH="$(date +%s 2>/dev/null || echo 0)"
+    fi
+}
+
+# Zero-fork pure-Bash integer-second timer fd (Bash 3.2.57 requires integer -t)
+SLEEP_FIFO="$SVC_DIR/.sleep.fifo"
+SLEEP_FD_OK=0
+rm -f "$SLEEP_FIFO" 2>/dev/null || true
+if mkfifo "$SLEEP_FIFO" 2>/dev/null && exec 7<>"$SLEEP_FIFO" 2>/dev/null; then
+    SLEEP_FD_OK=1
+    rm -f "$SLEEP_FIFO" 2>/dev/null || true
+fi
+zf_sleep() {
+    if [ "$SLEEP_FD_OK" -eq 1 ]; then
+        read -r -t "$1" _ <&7 2>/dev/null || true
+    else
+        sleep "$1"
+    fi
+}
+
+echo "[tesla.toolbox] Companion watchdog v1.2.3 started (pid=$$ ppid=$PPID)"
 
 if [ -f "$HELPER" ]; then
-    /bin/bash "$HELPER" tick >/dev/null 2>&1 || true
+    /bin/bash "$HELPER" tick 7>&- >/dev/null 2>&1 || true
 fi
 
 while true; do
+    had_event=0
+
     if [ -f "$S3_FILE" ]; then
         rm -f "$S3_FILE"
+        had_event=1
         echo "[tesla.toolbox] S3 resume detected; re-enforcing persistent switches & OTA/SSH rules"
         if [ -f "$HELPER" ]; then
-            /bin/bash "$HELPER" tick-s3 >/dev/null 2>&1 || true
+            /bin/bash "$HELPER" tick-s3 7>&- >/dev/null 2>&1 || true
         fi
     fi
 
     if [ -f "$CMD_FILE" ]; then
-        act="$(cat "$CMD_FILE" 2>/dev/null | tr -d '\r\n' || true)"
+        read -r act < "$CMD_FILE" 2>/dev/null || act=""
+        act="${act//$'\r'/}"
         rm -f "$CMD_FILE"
+        had_event=1
         if [ -n "$act" ] && [ -f "$HELPER" ]; then
-            /bin/bash "$HELPER" "$act" >/dev/null 2>&1 || true
+            /bin/bash "$HELPER" "$act" 7>&- >/dev/null 2>&1 || true
         fi
     fi
 
     if [ -f "$WAKE_FILE" ]; then
         rm -f "$WAKE_FILE"
+        had_event=1
     fi
 
-    if [ -f "$HELPER" ]; then
-        /bin/bash "$HELPER" tick >/dev/null 2>&1 || true
-    fi
-
-    printf '{"app_id":"tesla.toolbox","pid":%d,"ppid":%d,"uid":%d,"ts":%d}\n' "$$" "$PPID" "$(id -u)" "$(date +%s)" > "$SVC_DIR/heartbeat.json"
-
-    for _ in $(seq 1 30); do
-        if [ -f "$CMD_FILE" ] || [ -f "$WAKE_FILE" ] || [ -f "$S3_FILE" ]; then
-            break
+    if is_vehicle_display_sleeping; then
+        NEXT_DUE_TS=0
+        read_next_due_ts
+        due_now=0
+        if [ "$NEXT_DUE_TS" -gt 0 ]; then
+            refresh_now_epoch
+            [ "$NOW_EPOCH" -ge "$NEXT_DUE_TS" ] && due_now=1
         fi
-        sleep 0.5
-    done
+        if [ "$had_event" -eq 1 ] || [ "$due_now" -eq 1 ]; then
+            if [ -f "$HELPER" ]; then
+                /bin/bash "$HELPER" tick 7>&- >/dev/null 2>&1 || true
+            fi
+            read_next_due_ts
+            if [ "$NEXT_DUE_TS" -gt 0 ]; then
+                refresh_now_epoch
+            fi
+        fi
+        local_synced_due="$NEXT_DUE_TS"
+        for ((i=0; i<15; i++)); do
+            if [ -f "$CMD_FILE" ] || [ -f "$WAKE_FILE" ] || [ -f "$S3_FILE" ] || ! is_vehicle_display_sleeping; then
+                break
+            fi
+            read_next_due_ts
+            if [ "$NEXT_DUE_TS" -gt 0 ]; then
+                if [ "$local_synced_due" -eq 0 ] || [ "$NEXT_DUE_TS" != "$local_synced_due" ]; then
+                    refresh_now_epoch
+                    local_synced_due="$NEXT_DUE_TS"
+                fi
+                if [ "$NOW_EPOCH" -ge "$NEXT_DUE_TS" ]; then
+                    break
+                fi
+            else
+                local_synced_due=0
+            fi
+            zf_sleep 1
+            if [ "$local_synced_due" -gt 0 ]; then
+                NOW_EPOCH=$((NOW_EPOCH + 1))
+            fi
+        done
+    else
+        if [ -f "$HELPER" ]; then
+            /bin/bash "$HELPER" tick 7>&- >/dev/null 2>&1 || true
+        fi
+        refresh_now_epoch
+        printf '{"app_id":"tesla.toolbox","pid":%d,"ppid":%d,"uid":%d,"ts":%d}\n' "$$" "$PPID" "${EUID:-0}" "$NOW_EPOCH" > "$SVC_DIR/heartbeat.json"
+        for ((i=0; i<15; i++)); do
+            if [ -f "$CMD_FILE" ] || [ -f "$WAKE_FILE" ] || [ -f "$S3_FILE" ] || is_vehicle_display_sleeping; then
+                break
+            fi
+            zf_sleep 1
+        done
+    fi
 done

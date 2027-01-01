@@ -1,5 +1,5 @@
 #!/bin/bash
-# PlaidBox Tesla Engineering Toolbox (tesla.toolbox) v1.2.1 — Real-Firmware L4 Backend Helper
+# PlaidBox Tesla Engineering Toolbox (tesla.toolbox) v1.2.3 — Real-Firmware L4 Backend Helper
 # Zero rootfs patch: all persistent state in /opt/games/var/WebApp.tesla.toolbox, all runtime in /run/appstore/toolbox-sshd
 set -euo pipefail
 exec 6>&- 7>&- 8>&- 9>&- 2>/dev/null || true
@@ -84,11 +84,15 @@ OVERRIDE_SSH="/var/etc/override-ssh"
 
 SB_DIR="${TOOLBOX_SB_DIR:-/run/appstore/statusbar}"
 SWITCHES_DIR="${TOOLBOX_SWITCHES_DIR:-/run/appstore/switches}"
+SVC_RT_DIR="${TOOLBOX_SVC_DIR:-/run/appstore/services/tesla.toolbox}"
 SB_FILE="$SB_DIR/tesla.toolbox.json"
 SW_FILE="$SWITCHES_DIR/tesla.toolbox.json"
+DUE_FILE="$SVC_RT_DIR/next_due_ts"
 
-mkdir -p "$DATA_DIR" "$HOST_KEY_DIR" "$SHOT_DIR" "$CUSTOM_DATA_DIR" "$RT_DIR" "$CUSTOM_RT" "$CUSTOM_BG_DIR" "$CUSTOM_PAIR_DIR" "$SB_DIR" "$SWITCHES_DIR"
-chmod 700 "$HOST_KEY_DIR" 2>/dev/null || true
+if [ ! -d "$HOST_KEY_DIR" ]; then
+    mkdir -m 700 -p "$HOST_KEY_DIR" 2>/dev/null || true
+fi
+mkdir -p "$DATA_DIR" "$SHOT_DIR" "$CUSTOM_DATA_DIR" "$RT_DIR" "$CUSTOM_RT" "$CUSTOM_BG_DIR" "$CUSTOM_PAIR_DIR" "$SB_DIR" "$SWITCHES_DIR" "$SVC_RT_DIR"
 
 init_files() {
     if [ ! -s "$CFG_FILE" ] || ! jq -e 'type == "object"' "$CFG_FILE" >/dev/null 2>&1; then
@@ -878,10 +882,13 @@ sync_runtime() {
     if [ "$ssh_en" = "true" ] && [ -x /usr/sbin/sshd ]; then
         ensure_host_key
         mkdir -m 700 -p /var/empty /var/run/sshd "$RT_DIR" 2>/dev/null || true
-        chmod 600 "$KEYS_FILE" 2>/dev/null || true
+        if [ -f "$KEYS_FILE" ] && [ "$(stat -c '%a' "$KEYS_FILE" 2>/dev/null || echo 600)" != "600" ]; then
+            chmod 600 "$KEYS_FILE" 2>/dev/null || true
+        fi
         local pwd_opt="no"
         if [ "$tp_en" = "true" ]; then pwd_opt="yes"; fi
-        cat > "$SSHD_CFG" <<EOF
+        local cfg_tmp="${SSHD_CFG}.tmp.$$"
+        cat > "$cfg_tmp" <<EOF
 Port ${port}
 ListenAddress 0.0.0.0
 Protocol 2
@@ -901,6 +908,11 @@ ClientAliveInterval 15
 ClientAliveCountMax 4
 Subsystem sftp internal-sftp
 EOF
+        if [ ! -f "$SSHD_CFG" ] || ! cmp -s "$cfg_tmp" "$SSHD_CFG"; then
+            mv -f "$cfg_tmp" "$SSHD_CFG"
+        else
+            rm -f "$cfg_tmp"
+        fi
         local need_restart=0
         if ! is_toolbox_sshd_running; then
             need_restart=1
@@ -937,14 +949,48 @@ EOF
     if [ "$awake_rem_min" -gt 0 ] && [ -x /usr/local/bin/keep-ice-alive-permissive ]; then
         local last_p=0
         if [ -f "$AWAKE_LAST_FILE" ]; then
-            last_p="$(cat "$AWAKE_LAST_FILE" 2>/dev/null || echo 0)"
+            read -r last_p < "$AWAKE_LAST_FILE" 2>/dev/null || last_p=0
         fi
+        [[ "$last_p" =~ ^[0-9]+$ ]] || last_p=0
         if [ $((now - last_p)) -ge 600 ]; then
             local req_m=30
             if [ "$awake_rem_min" -lt 30 ] && [ "$awake_rem_min" -ne 999 ]; then req_m="$awake_rem_min"; fi
             /usr/local/bin/keep-ice-alive-permissive "$req_m" "plaidbox-toolbox" >/dev/null 2>&1 || true
             echo "$now" > "$AWAKE_LAST_FILE"
         fi
+    fi
+
+    # 5a. Export earliest scheduled wake timestamp (Keep-Awake renewal / expiry or temp-pwd expiry)
+    local next_due=0
+    if [ "$tp_en" = "true" ] && [ "${tp_exp:-0}" -gt "$now" ]; then
+        next_due="$tp_exp"
+    fi
+    if [ "$awake_rem_min" -gt 0 ]; then
+        if [ -x /usr/local/bin/keep-ice-alive-permissive ]; then
+            local lp_now=0 renew_at=0
+            if [ -f "$AWAKE_LAST_FILE" ]; then
+                read -r lp_now < "$AWAKE_LAST_FILE" 2>/dev/null || lp_now=0
+            fi
+            [[ "$lp_now" =~ ^[0-9]+$ ]] || lp_now=0
+            renew_at=$((lp_now > 0 ? lp_now + 600 : now + 600))
+            if [ "$renew_at" -le "$now" ]; then
+                renew_at=$((now + 600))
+            fi
+            if [ "$next_due" -eq 0 ] || [ "$renew_at" -lt "$next_due" ]; then
+                next_due="$renew_at"
+            fi
+        fi
+        if [ "$awake_mode" != "999" ] && [ "${awake_exp:-0}" -gt "$now" ]; then
+            if [ "$next_due" -eq 0 ] || [ "$awake_exp" -lt "$next_due" ]; then
+                next_due="$awake_exp"
+            fi
+        fi
+    fi
+    local cur_due=""
+    [ -r "$DUE_FILE" ] && read -r cur_due < "$DUE_FILE" 2>/dev/null || true
+    if [ "$cur_due" != "$next_due" ]; then
+        local dtmp="${DUE_FILE}.tmp.$$"
+        printf '%s\n' "$next_due" > "$dtmp" 2>/dev/null && mv -f "$dtmp" "$DUE_FILE" 2>/dev/null || rm -f "$dtmp" 2>/dev/null || true
     fi
 
     # 5b. Persistent OTA Pull Blocker, Persisted Modes & Custom Studio reconciliation
@@ -981,15 +1027,22 @@ EOF
             onl="true"
             det="${aw_txt}"
         fi
-        local stmp="${SB_FILE}.tmp.$$"
-        jq -n --arg id "tesla.toolbox" --arg lbl "$lbl" --arg det "$det" \
-              --arg tit "特斯拉工程工具箱 · SSH / OTA" \
-              --arg sub "端口 :${port} · OTA $([ "$ota_block" = "true" ] && echo 已拦截 || echo 原厂默认) · ${aw_txt}" \
-              --arg dot "$dot" --argjson onl "$onl" --arg ts "$(date -Iseconds)" \
-              '{app_id:$id, label:$lbl, detail:$det, title:$tit, subtitle:$sub, dot:$dot, online:$onl, theme:"auto", display_mode:"full", anchor:"auto_left", radius:16, show_dot:true, updated_at:$ts}' > "$stmp"
-        mv -f "$stmp" "$SB_FILE"
+        local sb_sub="端口 :${port} · OTA $([ "$ota_block" = "true" ] && echo 已拦截 || echo 原厂默认) · ${aw_txt}"
+        local sb_sig="${lbl}|${det}|${sb_sub}|${dot}|${onl}"
+        local prev_sb_sig=""
+        [ -r "$RT_DIR/sb.sig" ] && read -r prev_sb_sig < "$RT_DIR/sb.sig" 2>/dev/null || true
+        if [ "$sb_sig" != "$prev_sb_sig" ] || [ ! -f "$SB_FILE" ]; then
+            local stmp="${SB_FILE}.tmp.$$"
+            jq -n --arg id "tesla.toolbox" --arg lbl "$lbl" --arg det "$det" \
+                  --arg tit "特斯拉工程工具箱 · SSH / OTA" \
+                  --arg sub "$sb_sub" \
+                  --arg dot "$dot" --argjson onl "$onl" --arg ts "$(date -Iseconds)" \
+                  '{app_id:$id, label:$lbl, detail:$det, title:$tit, subtitle:$sub, dot:$dot, online:$onl, theme:"auto", display_mode:"full", anchor:"auto_left", radius:16, show_dot:true, updated_at:$ts}' > "$stmp"
+            mv -f "$stmp" "$SB_FILE"
+            printf '%s\n' "$sb_sig" > "$RT_DIR/sb.sig" 2>/dev/null || true
+        fi
     else
-        rm -f "$SB_FILE"
+        rm -f "$SB_FILE" "$RT_DIR/sb.sig"
     fi
 
     # 7. Sync Quick Switch Control Center (/run/appstore/switches/tesla.toolbox.json)
@@ -1001,13 +1054,19 @@ EOF
         if [ "$ota_block" = "true" ]; then
             sw_sub="${sw_sub} · 禁OTA"
         fi
-        local wtmp="${SW_FILE}.tmp.$$"
-        jq -n --arg id "tesla.toolbox" --arg tit "工程工具箱 · 车主 SSH 服务" --arg sub "$sw_sub" \
-              --argjson en "$running_now" --arg ts "$(date -Iseconds)" \
-              '{app_id:$id, title:$tit, subtitle:$sub, enabled:$en, updated_at:$ts}' > "$wtmp"
-        mv -f "$wtmp" "$SW_FILE"
+        local sw_sig="${sw_sub}|${running_now}"
+        local prev_sw_sig=""
+        [ -r "$RT_DIR/sw.sig" ] && read -r prev_sw_sig < "$RT_DIR/sw.sig" 2>/dev/null || true
+        if [ "$sw_sig" != "$prev_sw_sig" ] || [ ! -f "$SW_FILE" ]; then
+            local wtmp="${SW_FILE}.tmp.$$"
+            jq -n --arg id "tesla.toolbox" --arg tit "工程工具箱 · 车主 SSH 服务" --arg sub "$sw_sub" \
+                  --argjson en "$running_now" --arg ts "$(date -Iseconds)" \
+                  '{app_id:$id, title:$tit, subtitle:$sub, enabled:$en, updated_at:$ts}' > "$wtmp"
+            mv -f "$wtmp" "$SW_FILE"
+            printf '%s\n' "$sw_sig" > "$RT_DIR/sw.sig" 2>/dev/null || true
+        fi
     else
-        rm -f "$SW_FILE"
+        rm -f "$SW_FILE" "$RT_DIR/sw.sig"
     fi
     sync_custom_subswitches
 }
