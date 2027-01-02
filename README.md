@@ -1,3 +1,5 @@
+> 镜像自 [jiahao2333/PlaidBox-Apps](https://github.com/jiahao2333/PlaidBox-Apps)，原仓库更新由 GitHub Actions 自动同步。
+
 <div align="center">
 
 # PlaidBox-Apps
