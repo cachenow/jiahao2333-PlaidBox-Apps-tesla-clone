@@ -97,24 +97,25 @@ static int count_ws_clients_locked(rd_web_server_t *w) {
     return n;
 }
 
-static void build_init_pkt(rd_app_t *app, uint8_t out[6]) {
+static void build_init_pkt(rd_app_t *app, bool client_view_only, uint8_t out[6]) {
     pthread_mutex_lock(&app->lock);
     int fw = app->fb_w > 0 ? app->fb_w : 1920;
     int fh = app->fb_h > 0 ? app->fb_h : 1200;
+    bool hard_locked = app->cfg.readonly || (app->cfg.park_lock && !app->is_park);
     pthread_mutex_unlock(&app->lock);
     out[0] = 0x00;
     wr_be16(out + 1, (uint16_t)fw);
     wr_be16(out + 3, (uint16_t)fh);
-    out[5] = rd_is_input_locked(app) ? 1 : 0;
+    out[5] = (hard_locked || client_view_only) ? 1 : 0;
 }
 
-static void build_status_json(rd_app_t *app, char *out, size_t out_sz) {
+static void build_status_json(rd_app_t *app, bool client_view_only, char *out, size_t out_sz) {
     char gear[64], esc_gear[128];
-    bool is_park = rd_get_is_park(app, gear, sizeof(gear));
-    bool locked = rd_is_input_locked(app);
-    bool readonly = rd_get_readonly(app);
-    bool park_lock = rd_get_park_lock(app);
     pthread_mutex_lock(&app->lock);
+    bool is_park = app->is_park;
+    snprintf(gear, sizeof(gear), "%s", app->gear_label);
+    bool readonly = app->cfg.readonly;
+    bool park_lock = app->cfg.park_lock;
     bool scr_on = app->screen_on;
     bool disp_held = app->display_keepalive_held;
     int bl = app->backlight_val;
@@ -122,14 +123,18 @@ static void build_status_json(rd_app_t *app, char *out, size_t out_sz) {
     bool ka_act = app->awake_lease_active;
     rd_quality_t qp = app->cfg.quality_preset;
     pthread_mutex_unlock(&app->lock);
+
+    bool hard_locked = readonly || (park_lock && !is_park);
+    bool view_only = hard_locked || client_view_only;
     rd_json_escape(gear, esc_gear, sizeof(esc_gear));
     snprintf(out, out_sz,
              "{\"type\":\"status\",\"view_only\":%s,\"hard_locked\":%s,"
-             "\"readonly\":%s,\"park_lock\":%s,\"is_park\":%s,\"gear\":\"%s\","
+             "\"global_readonly\":%s,\"readonly\":%s,\"park_lock\":%s,\"is_park\":%s,\"gear\":\"%s\","
              "\"screen_on\":%s,\"display_keepalive_held\":%s,\"backlight\":%d,"
              "\"keep_awake\":%s,\"awake_lease_active\":%s,\"quality\":\"%s\"}",
-             locked ? "true" : "false",
-             (park_lock && !is_park) ? "true" : "false",
+             view_only ? "true" : "false",
+             hard_locked ? "true" : "false",
+             readonly ? "true" : "false",
              readonly ? "true" : "false",
              park_lock ? "true" : "false",
              is_park ? "true" : "false",
@@ -184,15 +189,18 @@ static void *ws_writer_thread(void *arg) {
 }
 
 static int ws_writer_start(rd_ws_slot_t *slot) {
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    (void)pthread_attr_setstacksize(&attr, RD_THREAD_STACK_SIZE);
     pthread_mutex_lock(&slot->queue_lock);
     slot->writer_stop = false;
-    if (pthread_create(&slot->writer_thread, NULL, ws_writer_thread, slot) != 0) {
-        pthread_mutex_unlock(&slot->queue_lock);
-        return -1;
+    int rc = pthread_create(&slot->writer_thread, &attr, ws_writer_thread, slot);
+    if (rc == 0) {
+        slot->writer_started = true;
     }
-    slot->writer_started = true;
     pthread_mutex_unlock(&slot->queue_lock);
-    return 0;
+    pthread_attr_destroy(&attr);
+    return rc == 0 ? 0 : -1;
 }
 
 static void ws_writer_stop(rd_ws_slot_t *slot) {
@@ -266,34 +274,6 @@ static void ws_queue_latest_frame(rd_web_server_t *w, uint8_t *frame, size_t len
     (void)queued;
 }
 
-static void ws_broadcast(rd_web_server_t *w, uint8_t opcode, const uint8_t *payload, size_t len) {
-    /* Snapshot active fds without holding ws_lock during blocking socket send */
-    int fds[RD_MAX_WS_CLIENTS];
-    int slots[RD_MAX_WS_CLIENTS];
-    int count = 0;
-
-    pthread_mutex_lock(&w->ws_lock);
-    for (int i = 0; i < RD_MAX_WS_CLIENTS; i++) {
-        if (w->ws_clients[i].active && w->ws_clients[i].fd >= 0) {
-            fds[count] = w->ws_clients[i].fd;
-            slots[count] = i;
-            count++;
-        }
-    }
-    pthread_mutex_unlock(&w->ws_lock);
-
-    for (int i = 0; i < count; i++) {
-        int s = slots[i];
-        pthread_mutex_lock(&w->ws_clients[s].write_lock);
-        if (w->ws_clients[s].active && w->ws_clients[s].fd == fds[i]) {
-            if (ws_send_frame_locked(fds[i], opcode, payload, len) != 0) {
-                shutdown(fds[i], SHUT_RDWR);
-            }
-        }
-        pthread_mutex_unlock(&w->ws_clients[s].write_lock);
-    }
-}
-
 static void *frame_sender_thread(void *arg) {
     rd_web_server_t *w = (rd_web_server_t *)arg;
     for (;;) {
@@ -320,9 +300,34 @@ static void *frame_sender_thread(void *arg) {
 
 void rd_web_broadcast_status(rd_web_server_t *w) {
     if (!w || !w->app) return;
-    char json[512];
-    build_status_json(w->app, json, sizeof(json));
-    ws_broadcast(w, 0x01, (const uint8_t *)json, strlen(json));
+    int fds[RD_MAX_WS_CLIENTS];
+    int slots[RD_MAX_WS_CLIENTS];
+    bool cvos[RD_MAX_WS_CLIENTS];
+    int count = 0;
+
+    pthread_mutex_lock(&w->ws_lock);
+    for (int i = 0; i < RD_MAX_WS_CLIENTS; i++) {
+        if (w->ws_clients[i].active && w->ws_clients[i].fd >= 0) {
+            fds[count] = w->ws_clients[i].fd;
+            slots[count] = i;
+            cvos[count] = w->ws_clients[i].client_view_only;
+            count++;
+        }
+    }
+    pthread_mutex_unlock(&w->ws_lock);
+
+    for (int i = 0; i < count; i++) {
+        int s = slots[i];
+        char json[512];
+        build_status_json(w->app, cvos[i], json, sizeof(json));
+        pthread_mutex_lock(&w->ws_clients[s].write_lock);
+        if (w->ws_clients[s].active && w->ws_clients[s].fd == fds[i]) {
+            if (ws_send_frame_locked(fds[i], 0x01, (const uint8_t *)json, strlen(json)) != 0) {
+                shutdown(fds[i], SHUT_RDWR);
+            }
+        }
+        pthread_mutex_unlock(&w->ws_clients[s].write_lock);
+    }
 }
 
 /* RFB client callbacks */
@@ -334,9 +339,33 @@ static void on_rfb_init(void *ctx, int fb_w, int fb_h) {
     pthread_mutex_unlock(&w->app->lock);
     if (w->app->touch) rd_touch_set_fb_size((rd_touch_t *)w->app->touch, fb_w, fb_h);
 
-    uint8_t init_pkt[6];
-    build_init_pkt(w->app, init_pkt);
-    ws_broadcast(w, 0x02, init_pkt, sizeof(init_pkt));
+    int fds[RD_MAX_WS_CLIENTS];
+    int slots[RD_MAX_WS_CLIENTS];
+    bool cvos[RD_MAX_WS_CLIENTS];
+    int count = 0;
+    pthread_mutex_lock(&w->ws_lock);
+    for (int i = 0; i < RD_MAX_WS_CLIENTS; i++) {
+        if (w->ws_clients[i].active && w->ws_clients[i].fd >= 0) {
+            fds[count] = w->ws_clients[i].fd;
+            slots[count] = i;
+            cvos[count] = w->ws_clients[i].client_view_only;
+            count++;
+        }
+    }
+    pthread_mutex_unlock(&w->ws_lock);
+
+    for (int i = 0; i < count; i++) {
+        int s = slots[i];
+        uint8_t init_pkt[6];
+        build_init_pkt(w->app, cvos[i], init_pkt);
+        pthread_mutex_lock(&w->ws_clients[s].write_lock);
+        if (w->ws_clients[s].active && w->ws_clients[s].fd == fds[i]) {
+            if (ws_send_frame_locked(fds[i], 0x02, init_pkt, sizeof(init_pkt)) != 0) {
+                shutdown(fds[i], SHUT_RDWR);
+            }
+        }
+        pthread_mutex_unlock(&w->ws_clients[s].write_lock);
+    }
     rd_web_broadcast_status(w);
 }
 
@@ -391,11 +420,23 @@ static int ensure_rfb_for_ws(rd_web_server_t *w, bool *created_out) {
     rd_rfb_client_t *rfb = (rd_rfb_client_t *)w->app->rfb;
     rd_x11vnc_mgr_t *xmgr = (rd_x11vnc_mgr_t *)w->app->x11vnc;
     if (created_out) *created_out = false;
+
+    pthread_mutex_lock(&w->rfb_lifecycle_lock);
+    if (!w->running) {
+        pthread_mutex_unlock(&w->rfb_lifecycle_lock);
+        return -1;
+    }
     if (rd_rfb_client_is_running(rfb)) {
         rd_rfb_client_request_full(rfb);
+        pthread_mutex_unlock(&w->rfb_lifecycle_lock);
         return 0;
     }
+
+    /* Ensure any self-exited previous RFB thread has fully joined & run on_rfb_close */
+    rd_rfb_client_stop(rfb);
+
     if (rd_x11vnc_acquire(xmgr) != 0) {
+        pthread_mutex_unlock(&w->rfb_lifecycle_lock);
         return -1;
     }
     pthread_mutex_lock(&w->ws_lock);
@@ -412,9 +453,11 @@ static int ensure_rfb_for_ws(rd_web_server_t *w, bool *created_out) {
         w->rfb_acquired = false;
         pthread_mutex_unlock(&w->ws_lock);
         rd_x11vnc_release(xmgr);
+        pthread_mutex_unlock(&w->rfb_lifecycle_lock);
         return -1;
     }
     if (created_out) *created_out = true;
+    pthread_mutex_unlock(&w->rfb_lifecycle_lock);
     return 0;
 }
 
@@ -439,6 +482,7 @@ static bool get_header_val(const char *hdrs, const char *name, char *out, size_t
     while (*p) {
         const char *eol = strstr(p, "\r\n");
         size_t llen = eol ? (size_t)(eol - p) : strlen(p);
+        if (llen == 0) break; /* Stop at blank line separating HTTP headers and body */
         if (llen > nlen + 1 && strncasecmp(p, name, nlen) == 0 && p[nlen] == ':') {
             const char *v = p + nlen + 1;
             while (*v == ' ' || *v == '\t') v++;
@@ -516,7 +560,47 @@ static char *read_file_all(const char *path, size_t *sz_out) {
     return buf;
 }
 
-static void handle_ws_json(rd_web_server_t *w, const char *text) {
+static bool origin_matches_host(const char *origin, const char *host) {
+    if (!origin || !origin[0] || !host || !host[0]) return false;
+    const char *p = NULL;
+    if (strncasecmp(origin, "http://", 7) == 0) p = origin + 7;
+    else if (strncasecmp(origin, "https://", 8) == 0) p = origin + 8;
+    else return false;
+
+    const char *end = p;
+    while (*end && *end != '/' && *end != '?' && *end != '#') {
+        if (*end == '@' || isspace((unsigned char)*end)) return false;
+        end++;
+    }
+    if (*end != '\0' && !(*end == '/' && end[1] == '\0')) return false;
+
+    size_t olen = (size_t)(end - p);
+    if (olen == 0) return false;
+    size_t hlen = strlen(host);
+    return olen == hlen && strncasecmp(p, host, olen) == 0;
+}
+
+static bool check_csrf_headers(const char *hdrs) {
+    char xrw[64] = "";
+    char origin[256] = "";
+    char host[256] = "";
+    bool has_xrw = get_header_val(hdrs, "X-Requested-With", xrw, sizeof(xrw)) && xrw[0] != '\0';
+    bool has_origin = get_header_val(hdrs, "Origin", origin, sizeof(origin)) && origin[0] != '\0';
+    bool has_host = get_header_val(hdrs, "Host", host, sizeof(host)) && host[0] != '\0';
+    if (has_origin) {
+        return has_host && origin_matches_host(origin, host);
+    }
+    return has_xrw;
+}
+
+static bool ws_slot_is_input_locked(rd_web_server_t *w, rd_ws_slot_t *slot) {
+    pthread_mutex_lock(&w->ws_lock);
+    bool cvo = slot->client_view_only;
+    pthread_mutex_unlock(&w->ws_lock);
+    return rd_is_input_locked(w->app) || cvo;
+}
+
+static void handle_ws_json(rd_web_server_t *w, rd_ws_slot_t *slot, const char *text) {
     rd_app_t *app = w->app;
     rd_touch_t *touch = (rd_touch_t *)app->touch;
     rd_rfb_client_t *rfb = (rd_rfb_client_t *)app->rfb;
@@ -525,14 +609,14 @@ static void handle_ws_json(rd_web_server_t *w, const char *text) {
     if (!rd_json_get_str(text, "type", type, sizeof(type))) return;
 
     if (strcmp(type, "touch_down") == 0) {
-        if (!rd_is_input_locked(app) && touch) {
+        if (!ws_slot_is_input_locked(w, slot) && touch) {
             double x = 0, y = 0;
             rd_json_get_double(text, "x", &x);
             rd_json_get_double(text, "y", &y);
             (void)rd_touch_down(touch, (int)(x + 0.5), (int)(y + 0.5));
         }
     } else if (strcmp(type, "touch_move") == 0) {
-        if (!rd_is_input_locked(app) && touch) {
+        if (!ws_slot_is_input_locked(w, slot) && touch) {
             double x = 0, y = 0;
             rd_json_get_double(text, "x", &x);
             rd_json_get_double(text, "y", &y);
@@ -541,7 +625,7 @@ static void handle_ws_json(rd_web_server_t *w, const char *text) {
     } else if (strcmp(type, "touch_up") == 0) {
         if (touch) (void)rd_touch_up(touch);
     } else if (strcmp(type, "scroll") == 0) {
-        if (!rd_is_input_locked(app) && touch) {
+        if (!ws_slot_is_input_locked(w, slot) && touch) {
             double x = 0, y = 0, dy = 0;
             rd_json_get_double(text, "x", &x);
             rd_json_get_double(text, "y", &y);
@@ -549,7 +633,7 @@ static void handle_ws_json(rd_web_server_t *w, const char *text) {
             rd_touch_scroll_async(touch, (int)(x + 0.5), (int)(y + 0.5), dy);
         }
     } else if (strcmp(type, "key") == 0) {
-        if (!rd_is_input_locked(app) && rfb) {
+        if (!ws_slot_is_input_locked(w, slot) && rfb) {
             int keysym = 0;
             bool down = false;
             rd_json_get_int(text, "keysym", &keysym);
@@ -559,11 +643,11 @@ static void handle_ws_json(rd_web_server_t *w, const char *text) {
     } else if (strcmp(type, "set_view_only") == 0) {
         bool want = false;
         if (rd_json_get_bool(text, "value", &want)) {
-            pthread_mutex_lock(&app->lock);
-            app->cfg.readonly = want;
-            pthread_mutex_unlock(&app->lock);
+            pthread_mutex_lock(&w->ws_lock);
+            slot->client_view_only = want;
+            pthread_mutex_unlock(&w->ws_lock);
             if (want && touch) rd_touch_ensure_up(touch);
-            (void)rd_save_config(app);
+            /* Per-session view-only only: never overwrite owner's global readonly */
             rd_web_broadcast_status(w);
         }
     } else if (strcmp(type, "set_quality") == 0) {
@@ -580,17 +664,25 @@ static void handle_ws_json(rd_web_server_t *w, const char *text) {
     } else if (strcmp(type, "refresh") == 0 || strcmp(type, "request_full") == 0) {
         if (rfb) rd_rfb_client_request_full(rfb);
     } else if (strcmp(type, "wake_screen") == 0) {
-        bool dim = false;
-        (void)rd_json_get_bool(text, "dim", &dim);
-        rd_trigger_wake_async(app, dim);
+        if (!rd_is_input_locked(app)) {
+            bool dim = false;
+            (void)rd_json_get_bool(text, "dim", &dim);
+            rd_trigger_wake_async(app, dim);
+        }
     } else if (strcmp(type, "sleep_screen") == 0) {
-        rd_trigger_sleep_async(app);
+        if (!rd_is_input_locked(app)) {
+            rd_trigger_sleep_async(app);
+        }
     }
 }
 
 static void handle_ws_session(rd_web_server_t *w, int fd, const char *ip) {
     rd_app_t *app = w->app;
     rd_touch_t *touch = (rd_touch_t *)app->touch;
+
+    /* Clear HTTP handshake read timeout for long-lived WebSocket connection */
+    struct timeval zero_tv = { .tv_sec = 0, .tv_usec = 0 };
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &zero_tv, sizeof(zero_tv));
 
     int slot = -1;
     pthread_mutex_lock(&w->ws_lock);
@@ -603,6 +695,7 @@ static void handle_ws_session(rd_web_server_t *w, int fd, const char *ip) {
             slot = i;
             w->ws_clients[i].active = true;
             w->ws_clients[i].fd = fd;
+            w->ws_clients[i].client_view_only = false;
             break;
         }
     }
@@ -614,6 +707,7 @@ static void handle_ws_session(rd_web_server_t *w, int fd, const char *ip) {
         pthread_mutex_lock(&w->ws_lock);
         w->ws_clients[slot].active = false;
         w->ws_clients[slot].fd = -1;
+        w->ws_clients[slot].client_view_only = false;
         pthread_mutex_unlock(&w->ws_lock);
         return;
     }
@@ -623,6 +717,14 @@ static void handle_ws_session(rd_web_server_t *w, int fd, const char *ip) {
     int keepalive = 1;
     (void)setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &keepalive, sizeof(keepalive));
     rd_log("[web] 浏览器接入 #%d (%s)", cid, ip);
+
+    /* Reset stale writer_stop / queued_frame before starting RFB so initial keyframe is never dropped */
+    pthread_mutex_lock(&w->ws_clients[slot].queue_lock);
+    w->ws_clients[slot].writer_stop = false;
+    free(w->ws_clients[slot].queued_frame);
+    w->ws_clients[slot].queued_frame = NULL;
+    w->ws_clients[slot].queued_len = 0;
+    pthread_mutex_unlock(&w->ws_clients[slot].queue_lock);
 
     bool created = false;
     if (ensure_rfb_for_ws(w, &created) != 0) {
@@ -635,9 +737,9 @@ static void handle_ws_session(rd_web_server_t *w, int fd, const char *ip) {
 
     if (!created) {
         uint8_t init_pkt[6];
-        build_init_pkt(app, init_pkt);
+        build_init_pkt(app, false, init_pkt);
         char status_json[512];
-        build_status_json(app, status_json, sizeof(status_json));
+        build_status_json(app, false, status_json, sizeof(status_json));
         pthread_mutex_lock(&w->ws_clients[slot].write_lock);
         (void)ws_send_frame_locked(fd, 0x02, init_pkt, sizeof(init_pkt));
         (void)ws_send_frame_locked(fd, 0x01, (const uint8_t *)status_json, strlen(status_json));
@@ -665,7 +767,7 @@ static void handle_ws_session(rd_web_server_t *w, int fd, const char *ip) {
             (void)ws_send_frame_locked(fd, 0xA, payload, plen);
             pthread_mutex_unlock(&w->ws_clients[slot].write_lock);
         } else if (op == 0x1 && payload) {
-            handle_ws_json(w, (const char *)payload);
+            handle_ws_json(w, &w->ws_clients[slot], (const char *)payload);
         }
         free(payload);
     }
@@ -677,6 +779,7 @@ cleanup:
     pthread_mutex_lock(&w->ws_lock);
     w->ws_clients[slot].active = false;
     w->ws_clients[slot].fd = -1;
+    w->ws_clients[slot].client_view_only = false;
     int rem = count_ws_clients_locked(w);
     pthread_cond_broadcast(&w->ws_cond);
     pthread_mutex_unlock(&w->ws_lock);
@@ -685,14 +788,20 @@ cleanup:
     rd_unregister_client(app, cid);
     rd_log("[web] 浏览器断开 #%d (剩余 %d)", cid, rem);
 
-    if (rem == 0) {
+    pthread_mutex_lock(&w->rfb_lifecycle_lock);
+    pthread_mutex_lock(&w->ws_lock);
+    bool stop_rfb = (count_ws_clients_locked(w) == 0);
+    pthread_mutex_unlock(&w->ws_lock);
+    if (stop_rfb) {
         rd_rfb_client_stop((rd_rfb_client_t *)app->rfb);
     }
+    pthread_mutex_unlock(&w->rfb_lifecycle_lock);
 }
 
 typedef struct {
     rd_web_server_t *web;
     int fd;
+    int http_slot;
     char ip[64];
 } http_arg_t;
 
@@ -701,6 +810,11 @@ static void *http_client_thread(void *arg) {
     rd_web_server_t *w = ha->web;
     rd_app_t *app = w->app;
     int fd = ha->fd;
+
+    /* Apply handshake timeout for HTTP header/body reading */
+    struct timeval htv = { .tv_sec = RD_HANDSHAKE_TIMEOUT_SEC, .tv_usec = 0 };
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &htv, sizeof(htv));
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &htv, sizeof(htv));
 
     char req[RD_MAX_HTTP_HDR + 1];
     size_t got = 0;
@@ -746,14 +860,26 @@ static void *http_client_thread(void *arg) {
         snprintf(path, sizeof(path), "%s", target);
     }
 
-    /* WebSocket upgrade: /ws (requires valid token via query or cookie) */
+    /* WebSocket upgrade: /ws (requires Origin check + valid token via query or cookie) */
     char upg[64];
     if (strcmp(path, "/ws") == 0 && get_header_val(hdrs, "Upgrade", upg, sizeof(upg)) &&
         strcasecmp(upg, "websocket") == 0) {
         char tok[128] = "";
+        bool used_cookie = false;
         if (!get_query_param(query, "token", tok, sizeof(tok))) {
-            (void)get_cookie_token(hdrs, tok, sizeof(tok));
+            used_cookie = get_cookie_token(hdrs, tok, sizeof(tok));
         }
+
+        char origin[256] = "";
+        char host[256] = "";
+        bool has_origin = get_header_val(hdrs, "Origin", origin, sizeof(origin)) && origin[0] != '\0';
+        bool has_host = get_header_val(hdrs, "Host", host, sizeof(host)) && host[0] != '\0';
+        if ((used_cookie && !has_origin) ||
+            (has_origin && (!has_host || !origin_matches_host(origin, host)))) {
+            http_send(fd, "403 Forbidden", "text/plain", NULL, "Forbidden Origin", 16);
+            goto out;
+        }
+
         if (!rd_check_session(app, tok)) {
             http_send(fd, "401 Unauthorized", "text/plain", NULL, "Unauthorized", 12);
             goto out;
@@ -779,6 +905,11 @@ static void *http_client_thread(void *arg) {
     }
 
     if (strcmp(method, "POST") == 0 && strcmp(path, "/api/auth") == 0) {
+        if (!check_csrf_headers(hdrs)) {
+            const char *err = "{\"ok\":false,\"message\":\"forbidden origin\"}";
+            http_send(fd, "403 Forbidden", "application/json; charset=utf-8", NULL, err, strlen(err));
+            goto out;
+        }
         char cl_str[32];
         size_t cl = 0;
         if (get_header_val(hdrs, "Content-Length", cl_str, sizeof(cl_str))) {
@@ -799,6 +930,17 @@ static void *http_client_thread(void *arg) {
             goto out;
         }
 
+        int64_t retry_after = 0;
+        if (rd_auth_is_locked_out(app, &retry_after)) {
+            free(body);
+            char rhdr[64];
+            snprintf(rhdr, sizeof(rhdr), "Retry-After: %lld\r\n",
+                     (long long)(retry_after > 0 ? retry_after : RD_AUTH_LOCKOUT_SEC));
+            const char *err = "{\"ok\":false,\"message\":\"错误次数过多，请 30 秒后再试\"}";
+            http_send(fd, "429 Too Many Requests", "application/json; charset=utf-8", rhdr, err, strlen(err));
+            goto out;
+        }
+
         char input_pin[64] = "";
         rd_json_get_str(body, "pin", input_pin, sizeof(input_pin));
         free(body);
@@ -806,11 +948,13 @@ static void *http_client_thread(void *arg) {
         char cur_pin[32];
         rd_get_pin(app, cur_pin, sizeof(cur_pin));
         if (!rd_ct_equal(input_pin, cur_pin)) {
+            (void)rd_auth_record_failure(app);
             usleep(400000);
             const char *err = "{\"ok\":false,\"message\":\"访问码错误\"}";
             http_send(fd, "403 Forbidden", "application/json; charset=utf-8", NULL, err, strlen(err));
             goto out;
         }
+        rd_auth_reset_failures(app);
         char token[64];
         if (!rd_create_session(app, token, sizeof(token))) {
             const char *err = "{\"ok\":false,\"message\":\"会话数已满\"}";
@@ -827,6 +971,15 @@ static void *http_client_thread(void *arg) {
     }
 
     if (strcmp(method, "POST") == 0 && strcmp(path, "/api/logout") == 0) {
+        if (!check_csrf_headers(hdrs)) {
+            const char *err = "{\"ok\":false,\"message\":\"forbidden origin\"}";
+            http_send(fd, "403 Forbidden", "application/json; charset=utf-8", NULL, err, strlen(err));
+            goto out;
+        }
+        char tok[128] = "";
+        if (get_cookie_token(hdrs, tok, sizeof(tok))) {
+            rd_remove_session(app, tok);
+        }
         const char *ok_json = "{\"ok\":true}";
         http_send(fd, "200 OK", "application/json; charset=utf-8",
                   "Set-Cookie: rd_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict\r\n",
@@ -862,8 +1015,17 @@ static void *http_client_thread(void *arg) {
     http_send(fd, "404 Not Found", "text/plain", NULL, "Not Found", 9);
 
 out:
+    pthread_mutex_lock(&w->ws_lock);
+    if (ha->http_slot >= 0 && ha->http_slot < RD_MAX_HTTP_THREADS) {
+        w->active_http_fds[ha->http_slot] = -1;
+    }
+    pthread_mutex_unlock(&w->ws_lock);
     rd_safe_close(&fd);
     free(ha);
+    pthread_mutex_lock(&w->ws_lock);
+    if (w->active_http_threads > 0) w->active_http_threads--;
+    pthread_cond_broadcast(&w->ws_cond);
+    pthread_mutex_unlock(&w->ws_lock);
     return NULL;
 }
 
@@ -882,19 +1044,50 @@ static void *web_accept_thread(void *arg) {
             continue;
         }
         rd_set_nodelay(cfd);
+
+        int http_slot = -1;
+        pthread_mutex_lock(&w->ws_lock);
+        if (w->running && w->active_http_threads < RD_MAX_HTTP_THREADS) {
+            for (int i = 0; i < RD_MAX_HTTP_THREADS; i++) {
+                if (w->active_http_fds[i] < 0) {
+                    http_slot = i;
+                    w->active_http_fds[i] = cfd;
+                    w->active_http_threads++;
+                    break;
+                }
+            }
+        }
+        pthread_mutex_unlock(&w->ws_lock);
+        if (http_slot < 0) {
+            close(cfd);
+            continue;
+        }
+
         http_arg_t *ha = (http_arg_t *)calloc(1, sizeof(*ha));
         if (!ha) {
+            pthread_mutex_lock(&w->ws_lock);
+            w->active_http_fds[http_slot] = -1;
+            if (w->active_http_threads > 0) w->active_http_threads--;
+            pthread_cond_broadcast(&w->ws_cond);
+            pthread_mutex_unlock(&w->ws_lock);
             close(cfd);
             continue;
         }
         ha->web = w;
         ha->fd = cfd;
+        ha->http_slot = http_slot;
         inet_ntop(AF_INET, &addr.sin_addr, ha->ip, sizeof(ha->ip));
         pthread_t th;
         pthread_attr_t attr;
         pthread_attr_init(&attr);
         pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        (void)pthread_attr_setstacksize(&attr, RD_THREAD_STACK_SIZE);
         if (pthread_create(&th, &attr, http_client_thread, ha) != 0) {
+            pthread_mutex_lock(&w->ws_lock);
+            w->active_http_fds[http_slot] = -1;
+            if (w->active_http_threads > 0) w->active_http_threads--;
+            pthread_cond_broadcast(&w->ws_cond);
+            pthread_mutex_unlock(&w->ws_lock);
             close(cfd);
             free(ha);
         }
@@ -907,10 +1100,14 @@ int rd_web_server_start(rd_web_server_t *w, rd_app_t *app, int port) {
     memset(w, 0, sizeof(*w));
     w->app = app;
     w->listen_fd = -1;
+    pthread_mutex_init(&w->rfb_lifecycle_lock, NULL);
     pthread_mutex_init(&w->ws_lock, NULL);
     pthread_cond_init(&w->ws_cond, NULL);
     pthread_mutex_init(&w->frame_lock, NULL);
     pthread_cond_init(&w->frame_cond, NULL);
+    for (int i = 0; i < RD_MAX_HTTP_THREADS; i++) {
+        w->active_http_fds[i] = -1;
+    }
     for (int i = 0; i < RD_MAX_WS_CLIENTS; i++) {
         w->ws_clients[i].web = w;
         w->ws_clients[i].fd = -1;
@@ -918,10 +1115,11 @@ int rd_web_server_start(rd_web_server_t *w, rd_app_t *app, int port) {
         pthread_mutex_init(&w->ws_clients[i].queue_lock, NULL);
         pthread_cond_init(&w->ws_clients[i].queue_cond, NULL);
     }
-    if (port <= 0) return 0;
 
-    /* Hook RFB callbacks into shared web server */
+    /* Always initialize RFB client (fd=-1 & mutexes) even if web port is disabled */
     rd_rfb_client_init((rd_rfb_client_t *)app->rfb, w, on_rfb_init, on_rfb_frame, on_rfb_close);
+
+    if (port <= 0) return 0;
 
     int lfd = rd_tcp_listen("0.0.0.0", port);
     if (lfd < 0) {
@@ -958,32 +1156,39 @@ void rd_web_server_stop(rd_web_server_t *w) {
     pthread_mutex_unlock(&w->frame_lock);
     rd_safe_close(&w->listen_fd);
 
-    int fds[RD_MAX_WS_CLIENTS];
-    int n = 0;
     pthread_mutex_lock(&w->ws_lock);
     for (int i = 0; i < RD_MAX_WS_CLIENTS; i++) {
         if (w->ws_clients[i].active && w->ws_clients[i].fd >= 0) {
-            fds[n++] = w->ws_clients[i].fd;
+            shutdown(w->ws_clients[i].fd, SHUT_RDWR);
+        }
+    }
+    for (int i = 0; i < RD_MAX_HTTP_THREADS; i++) {
+        if (w->active_http_fds[i] >= 0) {
+            shutdown(w->active_http_fds[i], SHUT_RDWR);
         }
     }
     pthread_mutex_unlock(&w->ws_lock);
-    for (int i = 0; i < n; i++) {
-        shutdown(fds[i], SHUT_RDWR);
-    }
 
     if (w->started) {
         pthread_join(w->accept_thread, NULL);
         w->started = false;
     }
     if (w->app && w->app->rfb) {
+        pthread_mutex_lock(&w->rfb_lifecycle_lock);
         rd_rfb_client_stop((rd_rfb_client_t *)w->app->rfb);
+        pthread_mutex_unlock(&w->rfb_lifecycle_lock);
     }
     if (w->frame_sender_started) {
         pthread_join(w->frame_sender_thread, NULL);
         w->frame_sender_started = false;
     }
     pthread_mutex_lock(&w->ws_lock);
-    while (count_ws_clients_locked(w) > 0) {
+    for (int i = 0; i < RD_MAX_HTTP_THREADS; i++) {
+        if (w->active_http_fds[i] >= 0) {
+            shutdown(w->active_http_fds[i], SHUT_RDWR);
+        }
+    }
+    while (count_ws_clients_locked(w) > 0 || w->active_http_threads > 0) {
         pthread_cond_wait(&w->ws_cond, &w->ws_lock);
     }
     pthread_mutex_unlock(&w->ws_lock);

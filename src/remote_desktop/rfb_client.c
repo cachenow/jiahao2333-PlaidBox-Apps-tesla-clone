@@ -70,6 +70,7 @@ static void jpeg_init_destination(j_compress_ptr cinfo) {
             dest->len = 0;
             dest->pub.next_output_byte = NULL;
             dest->pub.free_in_buffer = 0;
+            rd_jpeg_error_exit((j_common_ptr)cinfo);
             return;
         }
     }
@@ -81,18 +82,20 @@ static void jpeg_init_destination(j_compress_ptr cinfo) {
 
 static boolean jpeg_empty_output_buffer(j_compress_ptr cinfo) {
     rd_jpeg_dest_t *dest = (rd_jpeg_dest_t *)cinfo->dest;
-    size_t used = dest->cap - dest->pub.free_in_buffer;
-    size_t next_cap = dest->cap > 0 ? dest->cap * 2u : 64u * 1024u;
-    if (next_cap < dest->cap || next_cap > SIZE_MAX / 2u) {
-        next_cap = SIZE_MAX;
-    }
-    if (next_cap == SIZE_MAX || next_cap <= used) {
+    /* Per libjpeg empty_output_buffer contract (see jdatadst.c empty_mem_output_buffer),
+     * jchuff.c calls empty_output_buffer without flushing its register-cached free_in_buffer
+     * back to dest->pub.free_in_buffer: the entire dest->cap buffer has been filled. */
+    if (dest->failed || !dest->buffer || dest->cap == 0 || dest->cap > SIZE_MAX / 2u) {
         dest->failed = true;
+        rd_jpeg_error_exit((j_common_ptr)cinfo);
         return FALSE;
     }
+    size_t used = dest->cap;
+    size_t next_cap = used * 2u;
     unsigned char *nb = (unsigned char *)realloc(dest->buffer, next_cap);
     if (!nb) {
         dest->failed = true;
+        rd_jpeg_error_exit((j_common_ptr)cinfo);
         return FALSE;
     }
     dest->buffer = nb;
@@ -228,6 +231,7 @@ void rd_rfb_client_init(
     rd_rfb_close_cb on_close
 ) {
     memset(c, 0, sizeof(*c));
+    pthread_mutex_init(&c->lifecycle_lock, NULL);
     pthread_mutex_init(&c->lock, NULL);
     pthread_mutex_init(&c->write_lock, NULL);
     c->fd = -1;
@@ -275,7 +279,7 @@ void rd_rfb_client_request_full(rd_rfb_client_t *c) {
 
 void rd_rfb_client_set_quality(rd_rfb_client_t *c, rd_quality_t q) {
     int qi = (int)q;
-    if (qi < (int)RD_QUALITY_FAST) qi = (int)RD_QUALITY_FAST;
+    if (qi < (int)RD_QUALITY_ULTRAFAST) qi = (int)RD_QUALITY_ULTRAFAST;
     if (qi > (int)RD_QUALITY_LOSSLESS) qi = (int)RD_QUALITY_LOSSLESS;
     pthread_mutex_lock(&c->lock);
     c->quality = qi;
@@ -655,6 +659,9 @@ static void flush_dirty_tiles(
 
 static void *rfb_loop_thread(void *arg) {
     rd_rfb_client_t *c = (rd_rfb_client_t *)arg;
+    pthread_mutex_lock(&c->lock);
+    int fd = c->fd;
+    pthread_mutex_unlock(&c->lock);
     uint8_t *raw_buf = NULL;
     size_t raw_cap = 0;
     uint8_t *z_buf = NULL;
@@ -668,7 +675,7 @@ static void *rfb_loop_thread(void *arg) {
     rd_frame_builder_t frame_builder;
     memset(&frame_builder, 0, sizeof(frame_builder));
 
-    while (c->running) {
+    while (c->running && fd >= 0) {
         pthread_mutex_lock(&c->lock);
         bool inc = (c->need_full == 0);
         c->need_full = 0;
@@ -676,17 +683,17 @@ static void *rfb_loop_thread(void *arg) {
         if (send_update_req(c, inc) != 0) break;
 
         uint8_t mtype = 0;
-        if (rd_recv_all(c->fd, &mtype, 1) != 0) break;
+        if (rd_recv_all(fd, &mtype, 1) != 0) break;
 
         if (mtype == 0) {
             uint8_t hdr[3];
-            if (rd_recv_all(c->fd, hdr, 3) != 0) break;
+            if (rd_recv_all(fd, hdr, 3) != 0) break;
             uint16_t nrects = rd_be16(hdr + 1);
             if (c->tile_cand) memset(c->tile_cand, 0, (size_t)c->num_tiles);
             bool fatal = false;
             for (uint16_t i = 0; i < nrects && c->running; i++) {
                 uint8_t rhdr[12];
-                if (rd_recv_all(c->fd, rhdr, 12) != 0) { fatal = true; break; }
+                if (rd_recv_all(fd, rhdr, 12) != 0) { fatal = true; break; }
                 uint16_t rx = rd_be16(rhdr);
                 uint16_t ry = rd_be16(rhdr + 2);
                 uint16_t rw = rd_be16(rhdr + 4);
@@ -703,17 +710,17 @@ static void *rfb_loop_thread(void *arg) {
                         raw_buf = nb;
                         raw_cap = need;
                     }
-                    if (need > 0 && rd_recv_all(c->fd, raw_buf, need) != 0) { fatal = true; break; }
+                    if (need > 0 && rd_recv_all(fd, raw_buf, need) != 0) { fatal = true; break; }
                     if (need > 0) copy_rect_into_fb(c, rx, ry, rw, rh, raw_buf);
                 } else if (enc == 1) {
                     uint8_t src[4];
-                    if (rd_recv_all(c->fd, src, 4) != 0) { fatal = true; break; }
+                    if (rd_recv_all(fd, src, 4) != 0) { fatal = true; break; }
                     if (rw && rh) {
                         apply_copyrect_in_fb(c, rx, ry, rw, rh, rd_be16(src), rd_be16(src + 2));
                     }
                 } else if (enc == 6) {
                     uint8_t lb[4];
-                    if (rd_recv_all(c->fd, lb, 4) != 0) { fatal = true; break; }
+                    if (rd_recv_all(fd, lb, 4) != 0) { fatal = true; break; }
                     uint32_t zlen = rd_be32(lb);
                     if (zlen > RD_MAX_RECT_BYTES) { fatal = true; break; }
                     size_t pixels = (size_t)rw * (size_t)rh;
@@ -731,7 +738,7 @@ static void *rfb_loop_thread(void *arg) {
                         raw_buf = nb;
                         raw_cap = out_len;
                     }
-                    if (zlen > 0 && rd_recv_all(c->fd, z_buf, zlen) != 0) { fatal = true; break; }
+                    if (zlen > 0 && rd_recv_all(fd, z_buf, zlen) != 0) { fatal = true; break; }
                     if (out_len > 0) {
                         c->zs.next_in = z_buf;
                         c->zs.avail_in = (uInt)zlen;
@@ -762,25 +769,25 @@ static void *rfb_loop_thread(void *arg) {
             }
         } else if (mtype == 1) {
             uint8_t hdr[5];
-            if (rd_recv_all(c->fd, hdr, 5) != 0) break;
+            if (rd_recv_all(fd, hdr, 5) != 0) break;
             uint16_t n = rd_be16(hdr + 3);
             uint8_t dummy[6];
             bool ok = true;
             for (uint16_t i = 0; i < n; i++) {
-                if (rd_recv_all(c->fd, dummy, 6) != 0) { ok = false; break; }
+                if (rd_recv_all(fd, dummy, 6) != 0) { ok = false; break; }
             }
             if (!ok) break;
         } else if (mtype == 2) {
             /* Bell */
         } else if (mtype == 3) {
             uint8_t hdr[7];
-            if (rd_recv_all(c->fd, hdr, 7) != 0) break;
+            if (rd_recv_all(fd, hdr, 7) != 0) break;
             uint32_t tlen = rd_be32(hdr + 3);
             uint8_t sink[256];
             uint32_t rem = tlen;
             while (rem > 0) {
                 size_t chunk = rem > sizeof(sink) ? sizeof(sink) : rem;
-                if (rd_recv_all(c->fd, sink, chunk) != 0) { rem = 1; break; }
+                if (rd_recv_all(fd, sink, chunk) != 0) { rem = 1; break; }
                 rem -= (uint32_t)chunk;
             }
             if (rem != 0) break;
@@ -814,9 +821,11 @@ static void *rfb_loop_thread(void *arg) {
 }
 
 int rd_rfb_client_start(rd_rfb_client_t *c, int upstream_port) {
+    pthread_mutex_lock(&c->lifecycle_lock);
     pthread_mutex_lock(&c->lock);
     if (c->running) {
         pthread_mutex_unlock(&c->lock);
+        pthread_mutex_unlock(&c->lifecycle_lock);
         return 0;
     }
     if (c->thread_started) {
@@ -830,6 +839,7 @@ int rd_rfb_client_start(rd_rfb_client_t *c, int upstream_port) {
     int fd = rd_tcp_connect("127.0.0.1", upstream_port, 3000);
     if (fd < 0) {
         pthread_mutex_unlock(&c->lock);
+        pthread_mutex_unlock(&c->lifecycle_lock);
         return -1;
     }
     rd_set_nodelay(fd);
@@ -934,6 +944,7 @@ int rd_rfb_client_start(rd_rfb_client_t *c, int upstream_port) {
     }
     c->thread_started = true;
     pthread_mutex_unlock(&c->lock);
+    pthread_mutex_unlock(&c->lifecycle_lock);
     return 0;
 
 fail:
@@ -944,10 +955,12 @@ fail:
     free_fb_buffers_locked(c);
     close(fd);
     pthread_mutex_unlock(&c->lock);
+    pthread_mutex_unlock(&c->lifecycle_lock);
     return -1;
 }
 
 void rd_rfb_client_stop(rd_rfb_client_t *c) {
+    pthread_mutex_lock(&c->lifecycle_lock);
     pthread_mutex_lock(&c->lock);
     c->running = 0;
     int old_fd = -1;
@@ -968,6 +981,7 @@ void rd_rfb_client_stop(rd_rfb_client_t *c) {
     if (old_fd >= 0) {
         close(old_fd);
     }
+    pthread_mutex_unlock(&c->lifecycle_lock);
 }
 
 bool rd_rfb_client_is_running(rd_rfb_client_t *c) {

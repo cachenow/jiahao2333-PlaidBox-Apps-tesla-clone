@@ -8,6 +8,7 @@
 
 #include <arpa/inet.h>
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -26,6 +27,7 @@
 #include <unistd.h>
 
 static volatile sig_atomic_t g_stop_req = 0;
+static pthread_mutex_t g_file_io_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void on_sig(int sig) {
     (void)sig;
@@ -318,6 +320,7 @@ typedef enum {
 } bg_action_t;
 
 static void spawn_bg_job(rd_app_t *app, bg_action_t action, bool dim);
+static void refresh_gear_cache_only(rd_app_t *app);
 
 int rd_register_client(rd_app_t *app, const char *kind, const char *ip, int fd) {
     int id = -1;
@@ -342,6 +345,10 @@ int rd_register_client(rd_app_t *app, const char *kind, const char *ip, int fd) 
         }
     }
     pthread_mutex_unlock(&app->lock);
+    if (id >= 0) {
+        refresh_gear_cache_only(app);
+        rd_write_statusbar(app);
+    }
     if (need_awake) {
         spawn_bg_job(app, BG_KEEP_AWAKE, false);
     }
@@ -350,12 +357,14 @@ int rd_register_client(rd_app_t *app, const char *kind, const char *ip, int fd) 
 
 void rd_unregister_client(rd_app_t *app, int client_id) {
     bool need_sleep = false;
+    bool removed = false;
     pthread_mutex_lock(&app->lock);
     int remaining = 0;
     for (int i = 0; i < RD_MAX_CLIENTS; i++) {
         if (app->clients[i].active && app->clients[i].id == client_id) {
             app->clients[i].active = false;
             app->clients[i].fd = -1;
+            removed = true;
         } else if (app->clients[i].active) {
             remaining++;
         }
@@ -368,6 +377,9 @@ void rd_unregister_client(rd_app_t *app, int client_id) {
         }
     }
     pthread_mutex_unlock(&app->lock);
+    if (removed) {
+        rd_write_statusbar(app);
+    }
     if (need_sleep) {
         spawn_bg_job(app, BG_SLEEP_SCREEN, false);
     }
@@ -383,21 +395,27 @@ int rd_count_clients(rd_app_t *app) {
     return n;
 }
 
-int rd_kick_all_clients(rd_app_t *app) {
-    int fds[RD_MAX_CLIENTS];
+static int kick_clients_by_kind(rd_app_t *app, const char *kind_filter) {
     int n = 0;
+    /* Call shutdown() while holding app->lock so fd cannot be closed & reused concurrently */
     pthread_mutex_lock(&app->lock);
     for (int i = 0; i < RD_MAX_CLIENTS; i++) {
-        if (app->clients[i].active && app->clients[i].fd >= 0) {
-            fds[n++] = app->clients[i].fd;
-        }
+        if (!app->clients[i].active || app->clients[i].fd < 0) continue;
+        if (kind_filter && strcmp(app->clients[i].kind, kind_filter) != 0) continue;
+        shutdown(app->clients[i].fd, SHUT_RDWR);
+        n++;
     }
     pthread_mutex_unlock(&app->lock);
-    for (int i = 0; i < n; i++) {
-        shutdown(fds[i], SHUT_RDWR);
-    }
     if (app->touch) rd_touch_ensure_up((rd_touch_t *)app->touch);
     return n;
+}
+
+int rd_kick_all_clients(rd_app_t *app) {
+    return kick_clients_by_kind(app, NULL);
+}
+
+int rd_kick_vnc_clients(rd_app_t *app) {
+    return kick_clients_by_kind(app, "vnc");
 }
 
 bool rd_create_session(rd_app_t *app, char *token_out, size_t out_sz) {
@@ -440,9 +458,64 @@ bool rd_check_session(rd_app_t *app, const char *token) {
     return match;
 }
 
+void rd_remove_session(rd_app_t *app, const char *token) {
+    if (!token || !token[0]) return;
+    pthread_mutex_lock(&app->lock);
+    for (int i = 0; i < RD_MAX_SESSIONS; i++) {
+        if (app->sessions[i].active && rd_ct_equal(app->sessions[i].token, token)) {
+            app->sessions[i].active = false;
+            app->sessions[i].token[0] = '\0';
+        }
+    }
+    pthread_mutex_unlock(&app->lock);
+}
+
 void rd_clear_sessions(rd_app_t *app) {
     pthread_mutex_lock(&app->lock);
     for (int i = 0; i < RD_MAX_SESSIONS; i++) app->sessions[i].active = false;
+    pthread_mutex_unlock(&app->lock);
+}
+
+bool rd_auth_is_locked_out(rd_app_t *app, int64_t *retry_after_out) {
+    int64_t now = rd_now_sec();
+    bool locked = false;
+    int64_t rem = 0;
+    pthread_mutex_lock(&app->lock);
+    if (app->auth_lockout_until_sec > 0) {
+        if (now < app->auth_lockout_until_sec) {
+            locked = true;
+            rem = app->auth_lockout_until_sec - now;
+        } else {
+            app->auth_lockout_until_sec = 0;
+            app->auth_fail_count = 0;
+        }
+    }
+    pthread_mutex_unlock(&app->lock);
+    if (retry_after_out) *retry_after_out = rem;
+    return locked;
+}
+
+bool rd_auth_record_failure(rd_app_t *app) {
+    int64_t now = rd_now_sec();
+    bool triggered = false;
+    pthread_mutex_lock(&app->lock);
+    if (app->auth_lockout_until_sec > 0 && now >= app->auth_lockout_until_sec) {
+        app->auth_lockout_until_sec = 0;
+        app->auth_fail_count = 0;
+    }
+    app->auth_fail_count++;
+    if (app->auth_fail_count >= RD_AUTH_MAX_FAILS) {
+        app->auth_lockout_until_sec = now + RD_AUTH_LOCKOUT_SEC;
+        triggered = true;
+    }
+    pthread_mutex_unlock(&app->lock);
+    return triggered;
+}
+
+void rd_auth_reset_failures(rd_app_t *app) {
+    pthread_mutex_lock(&app->lock);
+    app->auth_fail_count = 0;
+    app->auth_lockout_until_sec = 0;
     pthread_mutex_unlock(&app->lock);
 }
 
@@ -452,6 +525,8 @@ void rd_invalidate_and_rotate_pin(rd_app_t *app, char *pin_out, size_t out_sz) {
     pthread_mutex_lock(&app->lock);
     snprintf(app->cfg.pin, sizeof(app->cfg.pin), "%s", npin);
     for (int i = 0; i < RD_MAX_SESSIONS; i++) app->sessions[i].active = false;
+    app->auth_fail_count = 0;
+    app->auth_lockout_until_sec = 0;
     pthread_mutex_unlock(&app->lock);
     if (pin_out && out_sz) snprintf(pin_out, out_sz, "%s", npin);
     (void)rd_save_config(app);
@@ -503,6 +578,7 @@ static void load_config(rd_app_t *app) {
 
 int rd_save_config(rd_app_t *app) {
     char dir[256], path[320], tmp[336], esc_pin[64];
+    pthread_mutex_lock(&g_file_io_lock);
     pthread_mutex_lock(&app->lock);
     snprintf(dir, sizeof(dir), "%s", app->cfg.state_dir);
     rd_json_escape(app->cfg.pin, esc_pin, sizeof(esc_pin));
@@ -519,8 +595,19 @@ int rd_save_config(rd_app_t *app) {
     mkdir_p_simple(dir);
     snprintf(path, sizeof(path), "%s/config.json", dir);
     snprintf(tmp, sizeof(tmp), "%s/config.json.tmp.%d", dir, (int)getpid());
-    FILE *f = fopen(tmp, "w");
-    if (!f) return -1;
+    int tfd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (tfd < 0) {
+        pthread_mutex_unlock(&g_file_io_lock);
+        return -1;
+    }
+    (void)fchmod(tfd, 0600);
+    FILE *f = fdopen(tfd, "w");
+    if (!f) {
+        close(tfd);
+        unlink(tmp);
+        pthread_mutex_unlock(&g_file_io_lock);
+        return -1;
+    }
     fprintf(f,
             "{\n"
             "  \"pin\": \"%s\",\n"
@@ -538,42 +625,73 @@ int rd_save_config(rd_app_t *app) {
             ro ? "true" : "false",
             pl ? "true" : "false",
             ka ? "true" : "false");
-    fclose(f);
-    chmod(tmp, 0600);
-    return rename(tmp, path);
+    int rc = (fclose(f) == 0 && rename(tmp, path) == 0) ? 0 : -1;
+    if (rc != 0) unlink(tmp);
+    pthread_mutex_unlock(&g_file_io_lock);
+    return rc;
 }
 
 /* ---- PlaidBox heartbeat / statusbar / park check ---- */
-void rd_write_heartbeat(rd_app_t *app) {
+static void rd_write_heartbeat_ex(rd_app_t *app, bool force, int64_t min_interval_sec) {
     if (!app->cfg.svc_dir[0]) return;
-    mkdir_p_simple(app->cfg.svc_dir);
+    int64_t now = rd_now_sec();
+    pthread_mutex_lock(&g_file_io_lock);
+    pthread_mutex_lock(&app->lock);
+    if (!force && app->last_heartbeat_sec > 0 && (now - app->last_heartbeat_sec) < min_interval_sec) {
+        pthread_mutex_unlock(&app->lock);
+        pthread_mutex_unlock(&g_file_io_lock);
+        return;
+    }
+    app->last_heartbeat_sec = now;
+    char svc_dir[256];
+    snprintf(svc_dir, sizeof(svc_dir), "%s", app->cfg.svc_dir);
+    pthread_mutex_unlock(&app->lock);
+
+    mkdir_p_simple(svc_dir);
     char path[320], tmp[336];
-    snprintf(path, sizeof(path), "%s/heartbeat.json", app->cfg.svc_dir);
+    snprintf(path, sizeof(path), "%s/heartbeat.json", svc_dir);
     snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-    FILE *f = fopen(tmp, "w");
-    if (!f) return;
-    fprintf(f, "{\"app_id\":\"%s\",\"pid\":%d,\"ppid\":%d,\"uid\":%d,\"ts\":%lld}\n",
-            RD_APP_ID, (int)getpid(), (int)getppid(), (int)getuid(), (long long)rd_now_sec());
-    fclose(f);
-    rename(tmp, path);
+    int tfd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (tfd >= 0) {
+        FILE *f = fdopen(tfd, "w");
+        if (f) {
+            fprintf(f, "{\"app_id\":\"%s\",\"pid\":%d,\"ppid\":%d,\"uid\":%d,\"ts\":%lld}\n",
+                    RD_APP_ID, (int)getpid(), (int)getppid(), (int)getuid(), (long long)now);
+            if (fclose(f) != 0 || rename(tmp, path) != 0) unlink(tmp);
+        } else {
+            close(tfd);
+            unlink(tmp);
+        }
+    }
+    pthread_mutex_unlock(&g_file_io_lock);
 }
 
-void rd_write_statusbar(rd_app_t *app) {
-    if (!app->cfg.statusbar_file[0]) return;
-    int ncli = rd_count_clients(app);
-    bool locked = rd_is_input_locked(app);
-    char detail[64], subtitle[192], esc_gear[64], gear[64];
-    bool is_park = rd_get_is_park(app, gear, sizeof(gear));
-    rd_json_escape(gear, esc_gear, sizeof(esc_gear));
+void rd_write_heartbeat(rd_app_t *app) {
+    rd_write_heartbeat_ex(app, true, 0);
+}
 
+static void rd_write_statusbar_ex(rd_app_t *app, bool force, int64_t max_age_sec) {
+    if (!app->cfg.statusbar_file[0]) return;
+    int ncli = 0;
+    char detail[64], subtitle[192], esc_gear[64], gear[64], sb_file[256];
+    int64_t now = rd_now_sec();
+
+    pthread_mutex_lock(&g_file_io_lock);
     pthread_mutex_lock(&app->lock);
+    for (int i = 0; i < RD_MAX_CLIENTS; i++) {
+        if (app->clients[i].active) ncli++;
+    }
+    bool is_park = app->is_park;
+    snprintf(gear, sizeof(gear), "%s", app->gear_label);
+    bool locked = app->cfg.readonly || (app->cfg.park_lock && !is_park);
     int wp = app->cfg.web_port;
     int vp = app->cfg.vnc_port;
     bool ven = app->cfg.vnc_enabled;
     bool awake_act = app->awake_lease_active;
     bool scr_on = app->screen_on;
-    pthread_mutex_unlock(&app->lock);
+    snprintf(sb_file, sizeof(sb_file), "%s", app->cfg.statusbar_file);
 
+    rd_json_escape(gear, esc_gear, sizeof(esc_gear));
     if (ncli > 0) {
         snprintf(detail, sizeof(detail), "%d人连接%s", ncli, locked ? "·只读" : "");
     } else {
@@ -584,46 +702,170 @@ void rd_write_statusbar(rd_app_t *app) {
              is_park ? "P档" : esc_gear,
              locked ? "只读" : "交互",
              awake_act ? "保活中" : (scr_on ? "亮屏" : "息屏"));
+    const char *dot = ncli > 0 ? "blue" : "green";
+
+    char sig[512];
+    snprintf(sig, sizeof(sig), "%s|%s|%s", detail, subtitle, dot);
+    if (!force && app->last_statusbar_sec > 0 &&
+        strcmp(sig, app->last_statusbar_sig) == 0 &&
+        (now - app->last_statusbar_sec) < max_age_sec) {
+        pthread_mutex_unlock(&app->lock);
+        pthread_mutex_unlock(&g_file_io_lock);
+        return;
+    }
+    snprintf(app->last_statusbar_sig, sizeof(app->last_statusbar_sig), "%s", sig);
+    app->last_statusbar_sec = now;
+    pthread_mutex_unlock(&app->lock);
 
     char dir[256];
-    snprintf(dir, sizeof(dir), "%s", app->cfg.statusbar_file);
+    snprintf(dir, sizeof(dir), "%s", sb_file);
     char *sl = strrchr(dir, '/');
     if (sl) { *sl = '\0'; mkdir_p_simple(dir); }
 
     char tmp[336];
-    snprintf(tmp, sizeof(tmp), "%s.tmp", app->cfg.statusbar_file);
-    FILE *f = fopen(tmp, "w");
-    if (!f) return;
-    fprintf(f,
-            "{\n"
-            "  \"app_id\": \"%s\",\n"
-            "  \"label\": \"远程\",\n"
-            "  \"detail\": \"%s\",\n"
-            "  \"title\": \"特斯拉远程桌面\",\n"
-            "  \"subtitle\": \"%s\",\n"
-            "  \"dot\": \"%s\",\n"
-            "  \"online\": true,\n"
-            "  \"theme\": \"auto\",\n"
-            "  \"display_mode\": \"full\",\n"
-            "  \"radius\": 16,\n"
-            "  \"show_dot\": true,\n"
-            "  \"anchor\": \"auto_left\",\n"
-            "  \"updated_at\": %lld\n"
-            "}\n",
-            RD_APP_ID, detail, subtitle,
-            ncli > 0 ? "blue" : "green",
-            (long long)rd_now_sec());
-    fclose(f);
-    rename(tmp, app->cfg.statusbar_file);
+    snprintf(tmp, sizeof(tmp), "%s.tmp", sb_file);
+    int tfd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (tfd >= 0) {
+        FILE *f = fdopen(tfd, "w");
+        if (f) {
+            fprintf(f,
+                    "{\n"
+                    "  \"app_id\": \"%s\",\n"
+                    "  \"label\": \"远程\",\n"
+                    "  \"detail\": \"%s\",\n"
+                    "  \"title\": \"特斯拉远程桌面\",\n"
+                    "  \"subtitle\": \"%s\",\n"
+                    "  \"dot\": \"%s\",\n"
+                    "  \"online\": true,\n"
+                    "  \"theme\": \"auto\",\n"
+                    "  \"display_mode\": \"full\",\n"
+                    "  \"radius\": 16,\n"
+                    "  \"show_dot\": true,\n"
+                    "  \"anchor\": \"auto_left\",\n"
+                    "  \"updated_at\": %lld\n"
+                    "}\n",
+                    RD_APP_ID, detail, subtitle, dot,
+                    (long long)now);
+            if (fclose(f) != 0 || rename(tmp, sb_file) != 0) unlink(tmp);
+        } else {
+            close(tfd);
+            unlink(tmp);
+        }
+    }
+    pthread_mutex_unlock(&g_file_io_lock);
+}
+
+void rd_write_statusbar(rd_app_t *app) {
+    rd_write_statusbar_ex(app, true, 0);
+}
+
+static bool read_gear_cache(bool *is_park_out, char *label_out, size_t label_sz) {
+    const char *path = getenv("PLAIDBOX_GEAR_CACHE");
+    if (!path || !path[0]) path = "/run/appstore/gear.cache";
+
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        close(fd);
+        return false;
+    }
+    int64_t age = rd_now_sec() - (int64_t)st.st_mtime;
+    if (age > 30 || age < -30) {
+        close(fd);
+        return false;
+    }
+
+    char buf[64];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return false;
+    buf[n] = '\0';
+
+    char *s = buf;
+    while (*s && isspace((unsigned char)*s)) s++;
+    char *nl = strpbrk(s, "\r\n");
+    if (nl) *nl = '\0';
+    size_t len = strlen(s);
+    while (len > 0 && isspace((unsigned char)s[len - 1])) s[--len] = '\0';
+    if (len == 0) return false;
+
+    bool is_p = (strcasecmp(s, "P") == 0 || strcasecmp(s, "PARK") == 0);
+    *is_park_out = is_p;
+    if (label_out && label_sz > 0) {
+        if (is_p) snprintf(label_out, label_sz, "PARK (P)");
+        else snprintf(label_out, label_sz, "%s", s);
+    }
+    return true;
+}
+
+static void apply_park_state(rd_app_t *app, bool is_p, const char *label) {
+    bool prev_locked = false;
+    bool now_locked = false;
+    bool state_changed = false;
+    bool scr_on = false;
+    int ncli = 0;
+    char new_label[64];
+
+    pthread_mutex_lock(&app->lock);
+    prev_locked = app->cfg.readonly || (app->cfg.park_lock && !app->is_park);
+    bool prev_park = app->is_park;
+    char prev_label[64];
+    snprintf(prev_label, sizeof(prev_label), "%s", app->gear_label);
+
+    app->is_park = is_p;
+    if (label && label[0]) snprintf(app->gear_label, sizeof(app->gear_label), "%s", label);
+    else snprintf(app->gear_label, sizeof(app->gear_label), "%s", is_p ? "PARK (P)" : "NOT_PARK");
+    snprintf(new_label, sizeof(new_label), "%s", app->gear_label);
+
+    now_locked = app->cfg.readonly || (app->cfg.park_lock && !app->is_park);
+    state_changed = (prev_park != is_p) || (strcmp(prev_label, app->gear_label) != 0);
+    scr_on = app->screen_on;
+    for (int i = 0; i < RD_MAX_CLIENTS; i++) {
+        if (app->clients[i].active) ncli++;
+    }
+    pthread_mutex_unlock(&app->lock);
+
+    if (prev_locked != now_locked) {
+        rd_log("[park] 档位锁变化 -> %s (%s)", now_locked ? "只读锁定" : "允许交互", new_label);
+        if (now_locked && app->touch) rd_touch_ensure_up((rd_touch_t *)app->touch);
+        if (app->web) rd_web_broadcast_status((rd_web_server_t *)app->web);
+        rd_write_statusbar(app);
+    } else if (state_changed) {
+        if (app->web && ncli > 0) rd_web_broadcast_status((rd_web_server_t *)app->web);
+        if (ncli > 0 || scr_on) rd_write_statusbar(app);
+    }
+}
+
+static void refresh_gear_cache_only(rd_app_t *app) {
+    bool is_p = true;
+    char label[64] = "";
+    if (read_gear_cache(&is_p, label, sizeof(label))) {
+        apply_park_state(app, is_p, label);
+    }
 }
 
 static void check_park_status(rd_app_t *app) {
+    bool is_p = true;
+    char label[64] = "";
+    /* 1. Zero-fork fast path via fresh /run/appstore/gear.cache */
+    if (read_gear_cache(&is_p, label, sizeof(label))) {
+        apply_park_state(app, is_p, label);
+        return;
+    }
+
+    /* 2. Never fork when 0 clients are connected or in external-vnc test mode */
+    if (rd_count_clients(app) <= 0) {
+        return;
+    }
     if (app->cfg.external_vnc_port > 0 || !app->cfg.check_park_bin[0]) {
-        return; /* Test mode or disabled */
+        return;
     }
     if (access(app->cfg.check_park_bin, R_OK) != 0) {
         return;
     }
+
     char cmd[384];
     snprintf(cmd, sizeof(cmd), "/bin/bash %s check-park 2>&1", app->cfg.check_park_bin);
     FILE *fp = popen(cmd, "r");
@@ -636,60 +878,166 @@ static void check_park_status(rd_app_t *app) {
         if (l > 0) snprintf(last, sizeof(last), "%s", line);
     }
     int st = pclose(fp);
-    bool is_p = (WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    is_p = (WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    apply_park_state(app, is_p, last);
+}
 
-    bool prev_locked = rd_is_input_locked(app);
-    pthread_mutex_lock(&app->lock);
-    app->is_park = is_p;
-    if (last[0]) snprintf(app->gear_label, sizeof(app->gear_label), "%s", last);
-    else snprintf(app->gear_label, sizeof(app->gear_label), "%s", is_p ? "PARK (P)" : "NOT_PARK");
-    pthread_mutex_unlock(&app->lock);
-    bool now_locked = rd_is_input_locked(app);
+static bool read_int_file(const char *path, int *out) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    char buf[64];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return false;
+    buf[n] = '\0';
+    char *s = buf;
+    while (*s && isspace((unsigned char)*s)) s++;
+    char *end = NULL;
+    long v = strtol(s, &end, 10);
+    if (end == s) return false;
+    *out = (int)v;
+    return true;
+}
 
-    if (prev_locked != now_locked) {
-        rd_log("[park] 档位锁变化 -> %s (%s)", now_locked ? "只读锁定" : "允许交互", app->gear_label);
-        if (now_locked && app->touch) rd_touch_ensure_up((rd_touch_t *)app->touch);
-        if (app->web) rd_web_broadcast_status((rd_web_server_t *)app->web);
+static bool is_runsvdir_sleeping(void) {
+    const char *rdir = getenv("PLAIDBOX_RUNSVDIR_DIR");
+    if (!rdir || !rdir[0]) rdir = "/run/runit/runsvdir";
+    char cur_path[320];
+    snprintf(cur_path, sizeof(cur_path), "%s/current", rdir);
+
+    char target[512];
+    ssize_t n = readlink(cur_path, target, sizeof(target) - 1);
+    if (n <= 0) return false;
+    target[n] = '\0';
+    while (n > 1 && target[n - 1] == '/') target[--n] = '\0';
+
+    const char *base = strrchr(target, '/');
+    base = base ? base + 1 : target;
+    return (strcmp(base, "loadshed") == 0 ||
+            strcmp(base, "lowpower") == 0 ||
+            strcmp(base, "sentry") == 0);
+}
+
+static void cap_log_file(const char *path, off_t max_bytes) {
+    if (!path || !path[0]) return;
+    struct stat st;
+    if (stat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > max_bytes) {
+        (void)truncate(path, 0);
     }
 }
 
-/* ---- Keep-awake lease (localhost:4035) & Display backlight/wake ---- */
-static void read_backlight_state(rd_app_t *app) {
-    char path[256];
+static void maintain_logs(rd_app_t *app) {
+    char svc_dir[256];
     pthread_mutex_lock(&app->lock);
-    snprintf(path, sizeof(path), "%s", app->cfg.backlight_file);
+    snprintf(svc_dir, sizeof(svc_dir), "%s", app->cfg.svc_dir);
+    pthread_mutex_unlock(&app->lock);
+    if (!svc_dir[0]) return;
+
+    char p1[320], p2[320];
+    snprintf(p1, sizeof(p1), "%s/remotedesk.log", svc_dir);
+    snprintf(p2, sizeof(p2), "%s/x11vnc.log", svc_dir);
+    cap_log_file(p1, (off_t)RD_LOG_MAX_BYTES);
+    cap_log_file(p2, (off_t)RD_LOG_MAX_BYTES);
+}
+
+/* ---- Keep-awake lease (localhost:4035) & Display backlight/wake ---- */
+static bool read_backlight_state(rd_app_t *app, bool notify_ws) {
+    char explicit_path[256];
+    bool explicit_set = false;
+    pthread_mutex_lock(&app->lock);
+    snprintf(explicit_path, sizeof(explicit_path), "%s", app->cfg.backlight_file);
+    explicit_set = app->cfg.backlight_file_explicit;
     pthread_mutex_unlock(&app->lock);
 
+    bool in_loadshed = is_runsvdir_sleeping();
     bool new_on = true;
     int new_val = -1;
-    if (path[0]) {
-        FILE *f = fopen(path, "r");
-        if (f) {
-            char buf[64] = "";
-            if (fgets(buf, sizeof(buf), f)) {
-                char *end = NULL;
-                long v = strtol(buf, &end, 10);
-                if (end != buf) {
-                    new_val = (int)v;
-                    new_on = (v > 0);
+
+    if (in_loadshed) {
+        new_on = false;
+        new_val = 0;
+    } else {
+        bool read_ok = false;
+        if (explicit_set && explicit_path[0]) {
+            int v = 0;
+            if (read_int_file(explicit_path, &v)) {
+                new_val = v;
+                new_on = (v > 0);
+                read_ok = true;
+            }
+        }
+        if (!read_ok) {
+            const char *bdir = getenv("PLAIDBOX_BACKLIGHT_DIR");
+            if (!bdir || !bdir[0]) bdir = "/sys/class/backlight";
+            DIR *dir = opendir(bdir);
+            if (dir) {
+                int found = 0;
+                bool any_on = false;
+                int best_val = -1;
+                struct dirent *ent;
+                while ((ent = readdir(dir)) != NULL) {
+                    if (ent->d_name[0] == '.' &&
+                        (ent->d_name[1] == '\0' || (ent->d_name[1] == '.' && ent->d_name[2] == '\0'))) {
+                        continue;
+                    }
+                    char epath[512];
+                    int en = snprintf(epath, sizeof(epath), "%s/%s", bdir, ent->d_name);
+                    if (en <= 0 || (size_t)en >= sizeof(epath)) continue;
+                    struct stat st;
+                    if (stat(epath, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+
+                    char fpath[544];
+                    int pwr = 0, bri = 0;
+                    snprintf(fpath, sizeof(fpath), "%s/bl_power", epath);
+                    bool has_pwr = read_int_file(fpath, &pwr);
+
+                    snprintf(fpath, sizeof(fpath), "%s/actual_brightness", epath);
+                    bool has_bri = read_int_file(fpath, &bri);
+                    if (!has_bri) {
+                        snprintf(fpath, sizeof(fpath), "%s/brightness", epath);
+                        has_bri = read_int_file(fpath, &bri);
+                    }
+                    if (!has_pwr && !has_bri) continue;
+
+                    found++;
+                    bool pwr_on = !has_pwr || (pwr == 0);
+                    bool bri_on = !has_bri || (bri > 0);
+                    if (pwr_on && bri_on) any_on = true;
+                    int eff_bri = has_bri ? (pwr_on ? bri : 0) : (pwr_on ? 1 : 0);
+                    if (eff_bri > best_val) best_val = eff_bri;
+                }
+                closedir(dir);
+                if (found > 0) {
+                    new_on = any_on;
+                    new_val = best_val;
+                } else {
+                    new_on = true; /* fail-open when no readable backlight node exists */
+                    new_val = -1;
                 }
             }
-            fclose(f);
         }
     }
 
     bool changed = false;
+    bool woke_up = false;
+    int ncli = 0;
     pthread_mutex_lock(&app->lock);
-    bool effective_on = new_on || app->display_keepalive_held;
+    bool prev_on = app->screen_on;
+    bool effective_on = in_loadshed ? false : (new_on || app->display_keepalive_held);
     if (app->screen_on != effective_on || app->backlight_val != new_val) {
         changed = (app->screen_on != effective_on);
+        woke_up = (!prev_on && effective_on);
         app->screen_on = effective_on;
         app->backlight_val = new_val;
     }
+    for (int i = 0; i < RD_MAX_CLIENTS; i++) {
+        if (app->clients[i].active) ncli++;
+    }
     pthread_mutex_unlock(&app->lock);
-    if (changed && app->web) {
+    if (notify_ws && changed && ncli > 0 && app->web) {
         rd_web_broadcast_status((rd_web_server_t *)app->web);
     }
+    return woke_up;
 }
 
 bool rd_send_keep_awake(rd_app_t *app, const char *reason) {
@@ -861,7 +1209,7 @@ bool rd_trigger_wake_screen(rd_app_t *app, bool dim) {
         }
     }
 
-    read_backlight_state(app);
+    (void)read_backlight_state(app, false);
     if (app->rfb) rd_rfb_client_request_full((rd_rfb_client_t *)app->rfb);
     if (app->web) rd_web_broadcast_status((rd_web_server_t *)app->web);
     rd_write_statusbar(app);
@@ -891,7 +1239,7 @@ bool rd_trigger_sleep_screen(rd_app_t *app) {
         rd_log("[wake] 已释放亮屏保持 (GUI_enableDisplayKeepAlive=false)");
     }
 
-    read_backlight_state(app);
+    (void)read_backlight_state(app, false);
     if (app->web) rd_web_broadcast_status((rd_web_server_t *)app->web);
     rd_write_statusbar(app);
     return ok;
@@ -921,18 +1269,29 @@ static void *bg_job_thread(void *arg) {
 }
 
 static void spawn_bg_job(rd_app_t *app, bg_action_t action, bool dim) {
+    pthread_mutex_lock(&app->lock);
+    if (app->bg_jobs >= 4) {
+        pthread_mutex_unlock(&app->lock);
+        return;
+    }
+    app->bg_jobs++;
+    pthread_mutex_unlock(&app->lock);
+
     bg_job_arg_t *ja = (bg_job_arg_t *)malloc(sizeof(*ja));
-    if (!ja) return;
+    if (!ja) {
+        pthread_mutex_lock(&app->lock);
+        if (app->bg_jobs > 0) app->bg_jobs--;
+        pthread_mutex_unlock(&app->lock);
+        return;
+    }
     ja->app = app;
     ja->action = action;
     ja->dim = dim;
-    pthread_mutex_lock(&app->lock);
-    app->bg_jobs++;
-    pthread_mutex_unlock(&app->lock);
     pthread_t th;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    (void)pthread_attr_setstacksize(&attr, RD_THREAD_STACK_SIZE);
     if (pthread_create(&th, &attr, bg_job_thread, ja) != 0) {
         pthread_mutex_lock(&app->lock);
         if (app->bg_jobs > 0) app->bg_jobs--;
@@ -1000,6 +1359,7 @@ static bool ctrl_check_token(rd_app_t *app, const char *hdrs) {
     while (*p) {
         const char *eol = strstr(p, "\r\n");
         size_t llen = eol ? (size_t)(eol - p) : strlen(p);
+        if (llen == 0) break; /* Stop at blank line separating HTTP headers and body */
         if (llen > 13 && strncasecmp(p, "X-Auth-Token:", 13) == 0) {
             const char *v = p + 13;
             while (*v == ' ' || *v == '\t') v++;
@@ -1118,11 +1478,21 @@ static void handle_ctrl_conn(rd_app_t *app, int fd) {
     size_t have = got - hdr_bytes;
     char body[4096];
     memset(body, 0, sizeof(body));
-    const char *clp = strcasestr(hdrs, "Content-Length:");
     size_t cl = 0;
-    if (clp) {
-        long t = strtol(clp + 15, NULL, 10);
-        if (t > 0 && (size_t)t < sizeof(body)) cl = (size_t)t;
+    for (const char *p = hdrs; *p && p < hdr_end; ) {
+        const char *eol = strstr(p, "\r\n");
+        size_t llen = eol ? (size_t)(eol - p) : strlen(p);
+        if (llen == 0) break;
+        if (llen > 15 && strncasecmp(p, "Content-Length:", 15) == 0) {
+            const char *v = p + 15;
+            while (v < p + llen && (*v == ' ' || *v == '\t')) v++;
+            char *endp = NULL;
+            long t = strtol(v, &endp, 10);
+            if (endp != v && t > 0 && (size_t)t < sizeof(body)) cl = (size_t)t;
+            break;
+        }
+        if (!eol) break;
+        p = eol + 2;
     }
     size_t cp = have > cl ? cl : have;
     if (cp > 0) memcpy(body, hdr_end + 4, cp);
@@ -1143,11 +1513,21 @@ static void handle_ctrl_conn(rd_app_t *app, int fd) {
         int iv = 0;
         char sv[64] = "";
 
+        bool prev_vnc_en = false;
+        bool new_vnc_en = false;
+        bool was_vnc_bound = false;
+        int vnc_port = 0;
+
         pthread_mutex_lock(&app->lock);
+        prev_vnc_en = app->cfg.vnc_enabled;
+        was_vnc_bound = app->vnc_bound;
+        vnc_port = app->cfg.vnc_port;
         if (rd_json_get_str(body, "pin", sv, sizeof(sv)) && strlen(sv) >= 4 && strlen(sv) <= 16) {
             if (strcmp(app->cfg.pin, sv) != 0) {
                 snprintf(app->cfg.pin, sizeof(app->cfg.pin), "%s", sv);
                 for (int i = 0; i < RD_MAX_SESSIONS; i++) app->sessions[i].active = false;
+                app->auth_fail_count = 0;
+                app->auth_lockout_until_sec = 0;
                 changed = true;
                 kick = true;
             }
@@ -1169,7 +1549,29 @@ static void handle_ctrl_conn(rd_app_t *app, int fd) {
             q_changed = true;
             changed = true;
         }
+        new_vnc_en = app->cfg.vnc_enabled;
         pthread_mutex_unlock(&app->lock);
+
+        if (app->vnc) {
+            rd_vnc_proxy_t *vnc = (rd_vnc_proxy_t *)app->vnc;
+            if (!prev_vnc_en && new_vnc_en && vnc_port > 0) {
+                bool bound = (rd_vnc_proxy_start(vnc, app, vnc_port) == 0);
+                pthread_mutex_lock(&app->lock);
+                app->vnc_bound = bound;
+                pthread_mutex_unlock(&app->lock);
+            } else if (prev_vnc_en && !new_vnc_en) {
+                (void)rd_kick_vnc_clients(app);
+                rd_vnc_proxy_stop(vnc);
+                pthread_mutex_lock(&app->lock);
+                app->vnc_bound = false;
+                pthread_mutex_unlock(&app->lock);
+            } else if (new_vnc_en && !was_vnc_bound && vnc_port > 0) {
+                bool bound = (rd_vnc_proxy_start(vnc, app, vnc_port) == 0);
+                pthread_mutex_lock(&app->lock);
+                app->vnc_bound = bound;
+                pthread_mutex_unlock(&app->lock);
+            }
+        }
 
         if (q_changed && app->rfb) {
             rd_rfb_client_set_quality((rd_rfb_client_t *)app->rfb, new_q);
@@ -1277,7 +1679,8 @@ static void init_defaults(rd_app_t *app) {
     app->cfg.quality_preset = RD_QUALITY_BALANCED;
     rd_gen_pin(app->cfg.pin);
     snprintf(app->cfg.touch_dev, sizeof(app->cfg.touch_dev), "%s", RD_DEFAULT_TOUCH_DEV);
-    snprintf(app->cfg.backlight_file, sizeof(app->cfg.backlight_file), "%s", RD_DEFAULT_BACKLIGHT_FILE);
+    app->cfg.backlight_file[0] = '\0';
+    app->cfg.backlight_file_explicit = false;
     snprintf(app->cfg.display, sizeof(app->cfg.display), "%s", RD_DEFAULT_DISPLAY);
     snprintf(app->cfg.x11vnc_bin, sizeof(app->cfg.x11vnc_bin), "%s", RD_DEFAULT_X11VNC_BIN);
     snprintf(app->cfg.check_park_bin, sizeof(app->cfg.check_park_bin), "%s", RD_DEFAULT_CHECK_PARK);
@@ -1350,7 +1753,10 @@ int main(int argc, char **argv) {
         else if (strcmp(a, "--bridge-token") == 0 && i + 1 < argc) snprintf(app.cfg.bridge_token, sizeof(app.cfg.bridge_token), "%s", argv[++i]);
         else if (strcmp(a, "--pin") == 0 && i + 1 < argc) snprintf(app.cfg.pin, sizeof(app.cfg.pin), "%s", argv[++i]);
         else if (strcmp(a, "--keep-awake-port") == 0 && i + 1 < argc) app.cfg.keep_awake_port = atoi(argv[++i]);
-        else if (strcmp(a, "--backlight-file") == 0 && i + 1 < argc) snprintf(app.cfg.backlight_file, sizeof(app.cfg.backlight_file), "%s", argv[++i]);
+        else if (strcmp(a, "--backlight-file") == 0 && i + 1 < argc) {
+            snprintf(app.cfg.backlight_file, sizeof(app.cfg.backlight_file), "%s", argv[++i]);
+            app.cfg.backlight_file_explicit = true;
+        }
         else if (strcmp(a, "--wake-cmd") == 0 && i + 1 < argc) snprintf(app.cfg.wake_cmd, sizeof(app.cfg.wake_cmd), "%s", argv[++i]);
         else if (strcmp(a, "--no-keep-awake") == 0) app.cfg.keep_awake = false;
         else if (strcmp(a, "--no-park-lock") == 0) app.cfg.park_lock = false;
@@ -1376,21 +1782,24 @@ int main(int argc, char **argv) {
 
     rd_rfb_client_t rfb;
     memset(&rfb, 0, sizeof(rfb));
+    rfb.fd = -1;
     app.rfb = &rfb;
 
     rd_web_server_t web;
     memset(&web, 0, sizeof(web));
+    web.listen_fd = -1;
     app.web = &web;
 
     rd_vnc_proxy_t vnc;
     memset(&vnc, 0, sizeof(vnc));
+    vnc.listen_fd = -1;
     app.vnc = &vnc;
 
     if (rd_web_server_start(&web, &app, app.cfg.web_port) != 0) {
         rd_touch_close(&touch);
         return 1;
     }
-    if (app.cfg.vnc_port > 0) {
+    if (app.cfg.vnc_enabled && app.cfg.vnc_port > 0) {
         if (rd_vnc_proxy_start(&vnc, &app, app.cfg.vnc_port) != 0) {
             rd_log("[vnc] 监听 0.0.0.0:%d 失败，降级为仅网页远控模式（请关闭占用 %d 端口的其他程序后重启本服务）",
                    app.cfg.vnc_port, app.cfg.vnc_port);
@@ -1418,12 +1827,12 @@ int main(int argc, char **argv) {
         }
     }
 
+    (void)read_backlight_state(&app, false);
     check_park_status(&app);
-    read_backlight_state(&app);
     rd_write_heartbeat(&app);
     rd_write_statusbar(&app);
-    rd_log("[remotedesk-d] v%s 启动完成 (web=:%d vnc=:%d ctrl=127.0.0.1:%d pin=%s)",
-           RD_VERSION, app.cfg.web_port, app.cfg.vnc_port, app.cfg.ctrl_port, app.cfg.pin);
+    rd_log("[remotedesk-d] v%s 启动完成 (web=:%d vnc=:%d vnc_en=%d ctrl=127.0.0.1:%d pin=******)",
+           RD_VERSION, app.cfg.web_port, app.cfg.vnc_port, app.cfg.vnc_enabled ? 1 : 0, app.cfg.ctrl_port);
 
     int tick = 0;
     while (!g_stop_req) {
@@ -1431,9 +1840,20 @@ int main(int argc, char **argv) {
         tick++;
         if (tick >= 12) { /* every ~3 seconds */
             tick = 0;
+            bool woke_up = read_backlight_state(&app, true);
+            int ncli = rd_count_clients(&app);
+            pthread_mutex_lock(&app.lock);
+            bool scr_on = app.screen_on;
+            pthread_mutex_unlock(&app.lock);
+
+            if (ncli == 0 && !scr_on) {
+                /* Screen-off / loadshed quiet mode: zero forks, zero tmpfs writes */
+                rd_x11vnc_check_idle(&xmgr);
+                continue;
+            }
+
             check_park_status(&app);
-            read_backlight_state(&app);
-            if (rd_count_clients(&app) > 0) {
+            if (ncli > 0) {
                 bool renew = false;
                 int64_t now = rd_now_sec();
                 pthread_mutex_lock(&app.lock);
@@ -1445,8 +1865,13 @@ int main(int argc, char **argv) {
                 if (renew) spawn_bg_job(&app, BG_KEEP_AWAKE, false);
             }
             rd_x11vnc_check_idle(&xmgr);
-            rd_write_heartbeat(&app);
-            rd_write_statusbar(&app);
+            maintain_logs(&app);
+            rd_write_heartbeat_ex(&app, false, 15);
+            if (woke_up) {
+                rd_write_statusbar(&app);
+            } else {
+                rd_write_statusbar_ex(&app, false, 30);
+            }
         }
     }
 

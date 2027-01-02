@@ -117,6 +117,18 @@ apply_fw() {
     done
 }
 
+release_display_keepalive() {
+    if [ -x /usr/local/bin/sdv ]; then
+        if command -v timeout >/dev/null 2>&1; then
+            timeout 3 /usr/local/bin/sdv GUI_fullScreenAppMode false >/dev/null 2>&1 || true
+            timeout 3 /usr/local/bin/sdv GUI_enableDisplayKeepAlive false >/dev/null 2>&1 || true
+        else
+            /usr/local/bin/sdv GUI_fullScreenAppMode false >/dev/null 2>&1 || true
+            /usr/local/bin/sdv GUI_enableDisplayKeepAlive false >/dev/null 2>&1 || true
+        fi
+    fi
+}
+
 case "${1:-}" in
     auth-token)
         if [ -f "$INSTALLED_FILE" ]; then
@@ -178,19 +190,35 @@ case "${1:-}" in
         ;;
     on-stop|on-uninstall)
         if [ -f "$SVC_DIR/service.pid" ]; then
-            pid="$(cat "$SVC_DIR/service.pid" 2>/dev/null || true)"
-            if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-                kill -TERM -- "-$pid" 2>/dev/null || true
-                kill -TERM "$pid" 2>/dev/null || true
-                sleep 0.3
-                kill -KILL -- "-$pid" 2>/dev/null || true
-                kill -KILL "$pid" 2>/dev/null || true
+            pid="$(tr -dc '0-9' < "$SVC_DIR/service.pid" 2>/dev/null || true)"
+            if [ -n "$pid" ] && [ "$pid" -gt 1 ] && [ "$pid" -ne "$$" ] && kill -0 "$pid" 2>/dev/null; then
+                self_pgid="$(ps -o pgid= -p "$$" 2>/dev/null | tr -dc '0-9' || true)"
+                target_pgid="$(ps -o pgid= -p "$pid" 2>/dev/null | tr -dc '0-9' || true)"
+                if [ -n "$target_pgid" ] && [ "$target_pgid" = "$pid" ] && [ "$target_pgid" != "$self_pgid" ]; then
+                    kill -TERM -- "-$pid" 2>/dev/null || true
+                else
+                    kill -TERM "$pid" 2>/dev/null || true
+                fi
+                for _ in 1 2 3 4 5 6 7 8 9 10; do
+                    kill -0 "$pid" 2>/dev/null || break
+                    sleep 0.15
+                done
+                if kill -0 "$pid" 2>/dev/null; then
+                    if [ -n "$target_pgid" ] && [ "$target_pgid" = "$pid" ] && [ "$target_pgid" != "$self_pgid" ]; then
+                        kill -KILL -- "-$pid" 2>/dev/null || true
+                    else
+                        kill -KILL "$pid" 2>/dev/null || true
+                    fi
+                fi
             fi
         fi
-        killall remotedesk-d 2>/dev/null || true
-        pkill -f '/usr/bin/x11vnc.*-rfbport 15900' 2>/dev/null || true
+        killall -TERM remotedesk-d 2>/dev/null || true
+        pkill -f 'x11vnc.*-localhost.*-rfbport' 2>/dev/null || true
+        sleep 0.1
+        killall -KILL remotedesk-d 2>/dev/null || true
+        release_display_keepalive
         remove_fw
-        rm -f "$SVC_DIR/heartbeat.json" "$SVC_DIR/remotedesk-d" "$SVC_DIR/x11vnc.log" "$SB_FILE"
+        rm -f "$SVC_DIR/service.pid" "$SVC_DIR/heartbeat.json" "$SVC_DIR/remotedesk-d" "$SVC_DIR/x11vnc.log" "$SVC_DIR/remotedesk.log" "$SB_FILE"
         echo "[${APP_ID}] cleaned up (${1})"
         ;;
     *)

@@ -722,6 +722,15 @@
     };
 
     const $ = (id) => document.getElementById(id);
+    function esc(s) {
+      return String(s == null ? '' : s).replace(/[&<>"']/g, (ch) => ({
+        '&': '&amp;',
+        '<': '&lt;',
+        '>': '&gt;',
+        '"': '&quot;',
+        "'": '&#39;',
+      })[ch]);
+    }
     let toastTimer = null;
     function toast(msg) {
       const el = $('toast');
@@ -828,7 +837,7 @@
     function renderQr() {
       const st = state.status;
       if (!st || !state.selectedIp) return;
-      const webUrl = `http://${state.selectedIp}:${st.web_port}/?pin=${st.pin}`;
+      const webUrl = `http://${state.selectedIp}:${st.web_port}/#pin=${encodeURIComponent(st.pin || '')}`;
       const vncText = st.vnc_enabled && st.vnc_port > 0
         ? `VNC: vnc://${state.selectedIp}:${st.vnc_port}（密码 ${st.pin}）`
         : 'VNC: 已关闭';
@@ -864,7 +873,7 @@
       } else {
         list.innerHTML = st.clients.map((c) => {
           const kind = c.kind === 'vnc' ? '原生 VNC' : '网页浏览器';
-          return `<div class="client-item"><span><b>${kind}</b> · ${c.ip}</span><span style="color:#86efac;">#${c.id} 在线</span></div>`;
+          return `<div class="client-item"><span><b>${esc(kind)}</b> · ${esc(c.ip)}</span><span style="color:#86efac;">#${esc(c.id)} 在线</span></div>`;
         }).join('');
       }
       renderQr();

@@ -89,11 +89,11 @@ jobs:
           metadata = json.loads(Path("apps/remote.desktop/tpkg.json").read_text())
           assert metadata["compatibility"]["cpuid_dispatched_elf"] is True
           header = binary.read_bytes()[:4]
-          assert header == b"\\x7fELF", "remote.desktop binary is not ELF"
+          assert header == b"\x7fELF", "remote.desktop binary is not ELF"
           dynamic = subprocess.run(["readelf", "-d", str(binary)], text=True, capture_output=True)
           assert "NEEDED" not in dynamic.stdout, "remote.desktop must remain statically linked"
           disassembly = subprocess.check_output(["objdump", "-d", str(binary)], text=True)
-          simd = re.findall(r"\\b(vmov|vpxor|vpadd|vpmov|vzeroupper|ymm\\d+|zmm\\d+)\\b", disassembly)
+          simd = re.findall(r"\b(vmov|vpxor|vpadd|vpmov|vzeroupper|ymm\d+|zmm\d+)\b", disassembly)
           assert simd, "expected libjpeg-turbo SIMD code was not found"
           print("REMOTE_DESKTOP_BINARY_AUDIT_PASS: static, CPU-dispatched SIMD, generic x86-64 build")
           PY

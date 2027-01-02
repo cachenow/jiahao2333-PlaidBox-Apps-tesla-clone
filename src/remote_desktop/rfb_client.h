@@ -14,6 +14,7 @@ typedef void (*rd_rfb_frame_cb)(void *ctx, const uint8_t *frame, size_t len);
 typedef void (*rd_rfb_close_cb)(void *ctx);
 
 typedef struct {
+    pthread_mutex_t lifecycle_lock;
     pthread_mutex_t lock;
     pthread_mutex_t write_lock;
     int fd;

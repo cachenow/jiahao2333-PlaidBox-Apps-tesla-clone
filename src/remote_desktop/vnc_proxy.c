@@ -8,6 +8,8 @@
 #include <poll.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 static uint16_t be16(const uint8_t *p) {
@@ -42,6 +44,7 @@ static bool is_allowed_enc(int32_t e) {
 typedef struct {
     rd_vnc_proxy_t *proxy;
     int cfd;
+    int slot;
     char ip[64];
 } vnc_client_arg_t;
 
@@ -209,7 +212,8 @@ static void handle_c2s(rd_app_t *app, int cfd, int sfd, volatile int *alive) {
 
 static void *vnc_client_thread(void *arg) {
     vnc_client_arg_t *ca = (vnc_client_arg_t *)arg;
-    rd_app_t *app = ca->proxy->app;
+    rd_vnc_proxy_t *proxy = ca->proxy;
+    rd_app_t *app = proxy->app;
     rd_x11vnc_mgr_t *xmgr = (rd_x11vnc_mgr_t *)app->x11vnc;
     rd_touch_t *touch = (rd_touch_t *)app->touch;
     int cfd = ca->cfd;
@@ -218,23 +222,16 @@ static void *vnc_client_thread(void *arg) {
     int cid = -1;
     rd_set_nodelay(cfd);
 
+    /* Handshake read/write timeout to prevent slowloris stalling */
+    struct timeval htv = { .tv_sec = RD_HANDSHAKE_TIMEOUT_SEC, .tv_usec = 0 };
+    (void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &htv, sizeof(htv));
+    (void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &htv, sizeof(htv));
+
     /* Check if VNC proxy is enabled */
     pthread_mutex_lock(&app->lock);
     bool vnc_on = app->cfg.vnc_enabled;
     pthread_mutex_unlock(&app->lock);
-    if (!vnc_on) {
-        close(cfd);
-        free(ca);
-        return NULL;
-    }
-
-    cid = rd_register_client(app, "vnc", ca->ip, cfd);
-    if (cid < 0) {
-        close(cfd);
-        free(ca);
-        return NULL;
-    }
-    rd_log("[vnc] 客户端接入 #%d (%s)", cid, ca->ip);
+    if (!vnc_on) goto done;
 
     /* 1. RFB 3.8 version handshake with enforced Security Type 2 (VNC Auth DES) */
     if (rd_send_all(cfd, "RFB 003.008\n", 12) != 0) goto done;
@@ -265,16 +262,33 @@ static void *vnc_client_thread(void *arg) {
     if (rd_send_all(cfd, challenge, 16) != 0) goto done;
     if (rd_recv_all(cfd, resp, 16) != 0) goto done;
 
+    if (rd_auth_is_locked_out(app, NULL)) {
+        rd_log("[vnc] 认证冷却锁定中，拒绝连接 (%s)", ca->ip);
+        send_sec_result(cfd, 1, "Too many failed attempts");
+        goto done;
+    }
+
     char pin[32];
     rd_get_pin(app, pin, sizeof(pin));
     rd_vnc_auth_encrypt(pin, challenge, expected);
     if (!rd_ct_equal_bytes(resp, expected, 16)) {
-        rd_log("[vnc] 密码校验失败 #%d (%s)", cid, ca->ip);
+        (void)rd_auth_record_failure(app);
+        rd_log("[vnc] 密码校验失败 (%s)", ca->ip);
         usleep(1000000);
         send_sec_result(cfd, 1, "Invalid PIN");
         goto done;
     }
+    rd_auth_reset_failures(app);
     send_sec_result(cfd, 0, NULL);
+
+    /* Clear handshake timeout now that authentication succeeded */
+    struct timeval zero_tv = { .tv_sec = 0, .tv_usec = 0 };
+    (void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &zero_tv, sizeof(zero_tv));
+    (void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &zero_tv, sizeof(zero_tv));
+
+    cid = rd_register_client(app, "vnc", ca->ip, cfd);
+    if (cid < 0) goto done;
+    rd_log("[vnc] 客户端接入 #%d (%s)", cid, ca->ip);
 
     /* 2. ClientInit */
     uint8_t cinit = 0;
@@ -337,7 +351,12 @@ static void *vnc_client_thread(void *arg) {
     volatile int alive = 1;
     s2c_arg_t sa = { .sfd = sfd, .cfd = cfd, .alive = &alive };
     pthread_t s2c_th;
-    if (pthread_create(&s2c_th, NULL, s2c_relay_thread, &sa) == 0) {
+    pthread_attr_t rattr;
+    pthread_attr_init(&rattr);
+    (void)pthread_attr_setstacksize(&rattr, RD_THREAD_STACK_SIZE);
+    int rrc = pthread_create(&s2c_th, &rattr, s2c_relay_thread, &sa);
+    pthread_attr_destroy(&rattr);
+    if (rrc == 0) {
         handle_c2s(app, cfd, sfd, &alive);
         alive = 0;
         shutdown(sfd, SHUT_RDWR);
@@ -347,14 +366,24 @@ static void *vnc_client_thread(void *arg) {
 
 done:
     if (touch) rd_touch_ensure_up(touch);
-    rd_safe_close(&sfd);
-    rd_safe_close(&cfd);
-    if (acquired) rd_x11vnc_release(xmgr);
+    /* Unregister client & clear active_fds BEFORE closing cfd to prevent FD reuse race */
     if (cid >= 0) {
         rd_unregister_client(app, cid);
         rd_log("[vnc] 客户端断开 #%d (%s)", cid, ca->ip);
     }
+    pthread_mutex_lock(&proxy->lock);
+    if (ca->slot >= 0 && ca->slot < RD_MAX_VNC_THREADS) {
+        proxy->active_fds[ca->slot] = -1;
+    }
+    pthread_mutex_unlock(&proxy->lock);
+    rd_safe_close(&sfd);
+    rd_safe_close(&cfd);
+    if (acquired) rd_x11vnc_release(xmgr);
     free(ca);
+    pthread_mutex_lock(&proxy->lock);
+    if (proxy->active_threads > 0) proxy->active_threads--;
+    pthread_cond_broadcast(&proxy->cond);
+    pthread_mutex_unlock(&proxy->lock);
     return NULL;
 }
 
@@ -372,20 +401,51 @@ static void *vnc_accept_thread(void *arg) {
             if (!p->running) break;
             continue;
         }
+
+        int slot = -1;
+        pthread_mutex_lock(&p->lock);
+        if (p->running && p->active_threads < RD_MAX_VNC_THREADS) {
+            for (int i = 0; i < RD_MAX_VNC_THREADS; i++) {
+                if (p->active_fds[i] < 0) {
+                    slot = i;
+                    p->active_fds[i] = cfd;
+                    p->active_threads++;
+                    break;
+                }
+            }
+        }
+        pthread_mutex_unlock(&p->lock);
+        if (slot < 0) {
+            close(cfd);
+            continue;
+        }
+
         vnc_client_arg_t *ca = (vnc_client_arg_t *)calloc(1, sizeof(*ca));
         if (!ca) {
+            pthread_mutex_lock(&p->lock);
+            p->active_fds[slot] = -1;
+            if (p->active_threads > 0) p->active_threads--;
+            pthread_cond_broadcast(&p->cond);
+            pthread_mutex_unlock(&p->lock);
             close(cfd);
             continue;
         }
         ca->proxy = p;
         ca->cfd = cfd;
+        ca->slot = slot;
         inet_ntop(AF_INET, &addr.sin_addr, ca->ip, sizeof(ca->ip));
 
         pthread_t th;
         pthread_attr_t attr;
         pthread_attr_init(&attr);
         pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        (void)pthread_attr_setstacksize(&attr, RD_THREAD_STACK_SIZE);
         if (pthread_create(&th, &attr, vnc_client_thread, ca) != 0) {
+            pthread_mutex_lock(&p->lock);
+            p->active_fds[slot] = -1;
+            if (p->active_threads > 0) p->active_threads--;
+            pthread_cond_broadcast(&p->cond);
+            pthread_mutex_unlock(&p->lock);
             close(cfd);
             free(ca);
         }
@@ -395,9 +455,16 @@ static void *vnc_accept_thread(void *arg) {
 }
 
 int rd_vnc_proxy_start(rd_vnc_proxy_t *p, rd_app_t *app, int port) {
-    memset(p, 0, sizeof(*p));
+    if (!p->sync_inited) {
+        memset(p, 0, sizeof(*p));
+        pthread_mutex_init(&p->lock, NULL);
+        pthread_cond_init(&p->cond, NULL);
+        p->listen_fd = -1;
+        for (int i = 0; i < RD_MAX_VNC_THREADS; i++) p->active_fds[i] = -1;
+        p->sync_inited = true;
+    }
     p->app = app;
-    p->listen_fd = -1;
+    if (p->started) return 0;
     if (port <= 0) return 0;
 
     int lfd = rd_tcp_listen("0.0.0.0", port);
@@ -406,10 +473,14 @@ int rd_vnc_proxy_start(rd_vnc_proxy_t *p, rd_app_t *app, int port) {
         return -1;
     }
     p->listen_fd = lfd;
+    pthread_mutex_lock(&p->lock);
     p->running = 1;
+    pthread_mutex_unlock(&p->lock);
     if (pthread_create(&p->accept_thread, NULL, vnc_accept_thread, p) != 0) {
         rd_safe_close(&p->listen_fd);
+        pthread_mutex_lock(&p->lock);
         p->running = 0;
+        pthread_mutex_unlock(&p->lock);
         return -1;
     }
     p->started = true;
@@ -418,10 +489,38 @@ int rd_vnc_proxy_start(rd_vnc_proxy_t *p, rd_app_t *app, int port) {
 }
 
 void rd_vnc_proxy_stop(rd_vnc_proxy_t *p) {
+    if (!p) return;
+    if (!p->sync_inited) {
+        p->running = 0;
+        return;
+    }
+    bool was_started = p->started;
+    pthread_mutex_lock(&p->lock);
     p->running = 0;
+    for (int i = 0; i < RD_MAX_VNC_THREADS; i++) {
+        if (p->active_fds[i] >= 0) {
+            shutdown(p->active_fds[i], SHUT_RDWR);
+        }
+    }
+    pthread_mutex_unlock(&p->lock);
+
     rd_safe_close(&p->listen_fd);
     if (p->started) {
         pthread_join(p->accept_thread, NULL);
         p->started = false;
+    }
+
+    pthread_mutex_lock(&p->lock);
+    for (int i = 0; i < RD_MAX_VNC_THREADS; i++) {
+        if (p->active_fds[i] >= 0) {
+            shutdown(p->active_fds[i], SHUT_RDWR);
+        }
+    }
+    while (p->active_threads > 0) {
+        pthread_cond_wait(&p->cond, &p->lock);
+    }
+    pthread_mutex_unlock(&p->lock);
+    if (was_started) {
+        rd_log("[vnc] 原生 VNC 代理已停止");
     }
 }

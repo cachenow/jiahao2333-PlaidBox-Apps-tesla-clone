@@ -27,6 +27,11 @@ if [[ "${INCLUDE_MOONLIGHT:-0}" == 1 ]]; then
     apps+=(moonlight.stream)
 fi
 
+if [[ ! -s "$REPO_ROOT/apps/remote.desktop/bin/remotedesk-d" ]]; then
+    echo "Missing apps/remote.desktop/bin/remotedesk-d. Run scripts/build_remotedesk_bin.sh first." >&2
+    exit 1
+fi
+
 for app in "${apps[@]}"; do
     echo "==> Packing $app..."
     python3 "$REPO_ROOT/sdk/tesla_app_sdk.py" pack "$REPO_ROOT/apps/$app" -o "$PKGS_DIR" "${SIGN_ARGS[@]+"${SIGN_ARGS[@]}"}"

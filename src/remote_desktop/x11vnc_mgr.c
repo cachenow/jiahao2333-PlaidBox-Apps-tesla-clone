@@ -85,7 +85,7 @@ static int start_locked(rd_x11vnc_mgr_t *m) {
             dup2(devnull, STDIN_FILENO);
             if (devnull > STDERR_FILENO) close(devnull);
         }
-        int logfd = open(log_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        int logfd = open(log_path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0644);
         if (logfd >= 0) {
             dup2(logfd, STDOUT_FILENO);
             dup2(logfd, STDERR_FILENO);

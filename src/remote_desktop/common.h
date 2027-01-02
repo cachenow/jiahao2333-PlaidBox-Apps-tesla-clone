@@ -37,6 +37,13 @@
 #define RD_MAX_RECT_BYTES (1920u * 1200u * 4u * 2u)
 #define RD_MAX_CLIENTS 32
 #define RD_MAX_SESSIONS 32
+#define RD_MAX_HTTP_THREADS 16
+#define RD_MAX_VNC_THREADS 8
+#define RD_THREAD_STACK_SIZE (256u * 1024u)
+#define RD_HANDSHAKE_TIMEOUT_SEC 10
+#define RD_AUTH_MAX_FAILS 5
+#define RD_AUTH_LOCKOUT_SEC 30
+#define RD_LOG_MAX_BYTES (256u * 1024u)
 #define RD_IDLE_STOP_SECS 60
 
 typedef enum {
@@ -63,6 +70,7 @@ typedef struct {
     char pin[32];
     char touch_dev[256];
     char backlight_file[256];
+    bool backlight_file_explicit;
     char wake_cmd[256];
     char display[64];
     char x11vnc_bin[256];
@@ -117,6 +125,15 @@ typedef struct {
     rd_client_info_t clients[RD_MAX_CLIENTS];
     rd_session_t sessions[RD_MAX_SESSIONS];
 
+    /* Global PIN brute-force limiter (protected by lock) */
+    int auth_fail_count;
+    int64_t auth_lockout_until_sec;
+
+    /* Periodic I/O throttling & statusbar dedup (protected by lock) */
+    int64_t last_heartbeat_sec;
+    int64_t last_statusbar_sec;
+    char last_statusbar_sig[512];
+
     /* Runtime hooks populated by main.c */
     void *touch;
     void *x11vnc;
@@ -139,9 +156,14 @@ int rd_register_client(rd_app_t *app, const char *kind, const char *ip, int fd);
 void rd_unregister_client(rd_app_t *app, int client_id);
 int rd_count_clients(rd_app_t *app);
 int rd_kick_all_clients(rd_app_t *app);
+int rd_kick_vnc_clients(rd_app_t *app);
 bool rd_create_session(rd_app_t *app, char *token_out, size_t out_sz);
 bool rd_check_session(rd_app_t *app, const char *token);
+void rd_remove_session(rd_app_t *app, const char *token);
 void rd_clear_sessions(rd_app_t *app);
+bool rd_auth_is_locked_out(rd_app_t *app, int64_t *retry_after_out);
+bool rd_auth_record_failure(rd_app_t *app);
+void rd_auth_reset_failures(rd_app_t *app);
 void rd_invalidate_and_rotate_pin(rd_app_t *app, char *pin_out, size_t out_sz);
 int rd_save_config(rd_app_t *app);
 void rd_write_statusbar(rd_app_t *app);

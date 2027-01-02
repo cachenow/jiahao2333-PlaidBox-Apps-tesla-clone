@@ -382,6 +382,7 @@
       let fbH = 1200;
       let viewOnly = false;
       let hardLocked = false;
+      let globalReadonly = false;
       let gearLabel = '';
       let screenOn = true;
       let awakeActive = false;
@@ -430,7 +431,7 @@
       function updateModeUI() {
         canvas.classList.toggle('readonly', viewOnly);
         if (hardLocked) {
-          btnViewOnly.textContent = '只读（非 P 档锁定）';
+          btnViewOnly.textContent = globalReadonly ? '只读（车机全局锁定）' : '只读（非 P 档锁定）';
           btnViewOnly.className = 'btn readonly';
           btnViewOnly.disabled = true;
         } else if (viewOnly) {
@@ -454,6 +455,11 @@
           screenPill.style.display = 'none';
           screenOffBar.classList.remove('show');
         }
+        btnWake.disabled = hardLocked;
+        btnWakeDim.disabled = hardLocked;
+        btnSleepScreen.disabled = hardLocked;
+        btnBarWake.disabled = hardLocked;
+        btnBarWakeDim.disabled = hardLocked;
         awakePill.style.display = awakeActive ? 'inline-flex' : 'none';
       }
 
@@ -655,22 +661,29 @@
         }
       }
 
-      function connectWs() {
+      function connectWs(opts) {
+        const silentOnFail = !!(opts && opts.silentOnFail);
         manualClose = false;
         hasFirstFrame = false;
         pendingFrame = null;
         lastFrameId = 0;
+        hardLocked = false;
+        globalReadonly = false;
         if (ws) { try { ws.close(); } catch (_) {} ws = null; }
         const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
         const q = authToken ? ('?token=' + encodeURIComponent(authToken)) : '';
         const url = proto + '//' + location.host + '/ws' + q;
-        setConnState('warn', '连接中…', '正在建立加密通道…');
+        if (!silentOnFail) {
+          setConnState('warn', '连接中…', '正在建立加密通道…');
+        }
 
         const sock = new WebSocket(url);
         sock.binaryType = 'arraybuffer';
         ws = sock;
+        let opened = false;
 
         sock.onopen = () => {
+          opened = true;
           loginMask.classList.add('hidden');
           setConnState('ok', '已连接', '等待车机初始化画面…');
           canvas.focus({ preventScroll: true });
@@ -683,12 +696,14 @@
               if (msg.type === 'status') {
                 if (typeof msg.view_only === 'boolean') viewOnly = msg.view_only;
                 if (typeof msg.hard_locked === 'boolean') hardLocked = msg.hard_locked;
+                if (typeof msg.global_readonly === 'boolean') globalReadonly = msg.global_readonly;
                 if (typeof msg.gear === 'string') gearLabel = msg.gear;
                 if (typeof msg.screen_on === 'boolean') screenOn = msg.screen_on;
                 if (typeof msg.awake_lease_active === 'boolean') awakeActive = msg.awake_lease_active;
                 if (typeof msg.quality === 'string' && qualitySelect.value !== msg.quality) {
                   qualitySelect.value = msg.quality;
                 }
+                if (viewOnly) sendTouchUp();
                 updateModeUI();
               } else if (msg.type === 'error') {
                 showToast(msg.message || '车机端错误');
@@ -705,6 +720,12 @@
           if (ws !== sock) return;
           ws = null;
           if (!manualClose) {
+            if (silentOnFail && !opened) {
+              loginMask.classList.remove('hidden');
+              loginErr.textContent = '';
+              setConnState('warn', '等待登录…', '');
+              return;
+            }
             setConnState('err', '连接已断开', '可能是访问码已更换或会话被车机踢出');
             loginMask.classList.remove('hidden');
             loginErr.textContent = '连接已断开，请重新验证访问码';
@@ -717,10 +738,13 @@
         try {
           const resp = await fetch('/api/auth', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Requested-With': 'TeslaRemoteDesk',
+            },
             body: JSON.stringify({ pin }),
           });
-          const data = await resp.json();
+          const data = await resp.json().catch(() => ({}));
           if (!resp.ok || !data.ok) {
             loginErr.textContent = (data && data.message) || '访问码错误';
             return false;
@@ -832,12 +856,14 @@
       document.addEventListener('visibilitychange', () => { if (document.hidden) sendTouchUp(); });
 
       const triggerWake = (dim) => {
+        if (hardLocked) return;
         sendJson({ type: 'wake_screen', dim: !!dim });
         showToast(dim ? '已发送暗屏唤醒指令' : '已发送唤醒屏幕指令');
       };
       btnWake.onclick = () => triggerWake(false);
       btnWakeDim.onclick = () => triggerWake(true);
       btnSleepScreen.onclick = () => {
+        if (hardLocked) return;
         sendJson({ type: 'sleep_screen' });
         showToast('已释放亮屏保持，车机将自动息屏');
       };
@@ -879,7 +905,10 @@
         sendTouchUp();
         if (ws) { try { ws.close(); } catch (_) {} ws = null; }
         authToken = '';
-        await fetch('/api/logout', { method: 'POST' }).catch(() => {});
+        await fetch('/api/logout', {
+          method: 'POST',
+          headers: { 'X-Requested-With': 'TeslaRemoteDesk' },
+        }).catch(() => {});
         loginMask.classList.remove('hidden');
         loginErr.textContent = '';
         pinField.value = '';
@@ -907,23 +936,19 @@
         frameCount = 0; byteCount = 0; lastStatTs = now;
       }, 1000);
 
-      // Auto-login if scanned from QR code (?pin=...)
-      const params = new URLSearchParams(location.search);
-      const urlPin = params.get('pin');
-      if (urlPin) {
+      // Auto-login if scanned from QR code (#pin=... or legacy ?pin=...)
+      const hashParams = new URLSearchParams(location.hash.replace(/^#/, ''));
+      const searchParams = new URLSearchParams(location.search);
+      const urlPin = hashParams.get('pin') || searchParams.get('pin');
+      if (location.hash || location.search) {
         history.replaceState(null, '', location.pathname);
+      }
+      if (urlPin) {
         pinField.value = urlPin;
         doLogin(urlPin);
       } else {
-        // Try connecting via existing HttpOnly cookie first
-        const probe = new WebSocket((location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + location.host + '/ws');
-        probe.onopen = () => {
-          probe.close();
-          connectWs();
-        };
-        probe.onerror = () => {
-          loginMask.classList.remove('hidden');
-        };
+        // Try connecting directly via existing HttpOnly cookie (single WS, no throwaway probe)
+        connectWs({ silentOnFail: true });
       }
     })();
   </script>

@@ -9,6 +9,7 @@ SVC_DIR="/run/appstore/services/${APP_ID}"
 DATA_DIR="/opt/games/var/Plugin.${APP_ID}"
 INSTALLED_FILE="/opt/games/usr/appstore/state/installed.json"
 FW_RECORD="${SVC_DIR}/fw_rules.txt"
+PID_FILE="${SVC_DIR}/service.pid"
 SB_FILE="/run/appstore/statusbar/${APP_ID}.json"
 LOG_FILE="${SVC_DIR}/remotedesk.log"
 
@@ -106,6 +107,7 @@ fi
 
 CHILD_PID=""
 cleanup() {
+    trap - TERM INT EXIT
     set +e
     if [ -n "$CHILD_PID" ] && kill -0 "$CHILD_PID" 2>/dev/null; then
         kill -TERM "$CHILD_PID" 2>/dev/null || true
@@ -116,12 +118,14 @@ cleanup() {
         kill -KILL "$CHILD_PID" 2>/dev/null || true
     fi
     remove_fw
-    rm -f "$SVC_DIR/heartbeat.json" "$SB_FILE" "$LOG_FILE"
+    rm -f "$PID_FILE" "$SVC_DIR/heartbeat.json" "$SB_FILE" "$LOG_FILE"
     exit 0
 }
 trap cleanup TERM INT EXIT
 
 apply_fw "$WEB_PORT" "$VNC_PORT" "$VNC_EN"
+: > "$LOG_FILE"
+printf '%s\n' "$$" > "$PID_FILE"
 
 echo "[${APP_ID}] starting remotedesk-d v${BIN_VER} (web=:${WEB_PORT} vnc=:${VNC_PORT} vnc_en=${VNC_EN})"
 RD_BRIDGE_TOKEN="$BRIDGE_TOKEN" "$SVC_DIR/remotedesk-d" \

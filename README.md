@@ -40,35 +40,14 @@
 | **`tailscale.vpn`** | **Tailscale / Headscale 组网** | `L4` | Dock + 顶栏 + 开关 | 静态 Go `tailscaled` (`GOAMD64=v1`) | 单二进制 Multicall 静态引擎，支持车屏扫码登录、AuthKey、自建 Headscale、Tailscale SSH 与顶栏胶囊状态监控 |
 | **`root.cockpit`** | **Root Cockpit 文件与终端台** | `L4` | Dock + 开关 | 纯 C11 `cockpit-d` (`GLIBC≤2.34`) | 四区三态车载触屏文件管理器 + 基于 `/dev/ptmx` 的持久真终端工作台，支持 U 盘 `/media` & `/mnt/usb` 与 `/opt/games` 管理 |
 | **`sys.hud`** | **顶栏算力与网速微胶囊** | `L4` | 顶栏 *(免刷新热装)* | 纯 Bash 轻量采集 | 零底栏图标污染，`<0.5s` 免重启 `QtCar` 秒装，实时显示车机 CPU 负载、APU 温度与实时下行网速，支持点击切换视觉样式 |
-| **`remote.desktop`** | **特斯拉远程桌面** | `L4` | Dock + 顶栏 + 开关 | 静态 C11 `remotedesk-d` | 单客户端 HTML5 WebSocket / VNC 远程桌面，支持弱网 JPEG 档位、脏区刷新、触控注入、P 档安全锁与 Tailscale / ZeroTier 网络 |
+| **`remote.desktop`** | **特斯拉远程桌面** | `L4` | Dock + 顶栏 + 开关 | 静态 C11 `remotedesk-d` (`x86_64-musl`) | 浏览器扫码远控 (`:6080`) + 原生 VNC DES 代理 (`:5900`) 双栈：5 档自适应画质与脏区刷新、evdev 多点触控注入、按需 `x11vnc` 与休眠静默、P 档/全局只读安全联锁，支持 Wi-Fi / Tailscale / ZeroTier（[详见文档](src/remote_desktop/README.md)） |
 
 ---
 
-### 可选社区应用
+### 社区贡献与扩展应用文档
 
-[Moonlight 2.5.2](src/moonlight/README.md)（`moonlight.stream`，L4，Dock）可在驻车时串流自己的 Sunshine 主机。面向 INFOZ 横屏，支持中英文、原生视频显示以及浏览器解码。默认打包列表保持不变。
-
-### 相关项目
-
-- [PlaidBox 主项目](https://github.com/jiahao2333/PlaidBox)：车机 AppStore、控制平面与 SDK。
-- [Tesla INFOZ USB LVM Root](https://github.com/Bruce-Ming/tesla-infoz-usb-lvm-root)：Tesla INFOZ 研究与 PlaidBox 离线安装工具。
-- [Tesla Remote Desktop 原始项目](https://github.com/Bruce-Ming/tesla-remote-desktop)：远程桌面独立开发仓库；本仓库维护其 PlaidBox 应用集成版本。
-
-### 特斯拉远程桌面
-
-![特斯拉远程桌面总览](docs/images/remote-desktop-overview.png)
-
-![特斯拉远程桌面控制界面](docs/images/remote-desktop-control.png)
-
-`remote.desktop` 是面向单客户端、弱网环境设计的车机远程桌面应用，提供 HTML5 WebSocket（默认 `:6080`）和可选 VNC（默认 `:5900`）入口，支持 JPEG 画质档位、脏区刷新、触控注入、P 档安全锁，以及通过 Tailscale 或 ZeroTier 访问。
-
-当前发布版本：**`1.4.1`**
-
-可从 [GitHub Releases](https://github.com/Bruce-Ming/PlaidBox-Apps/releases) 下载签名安装包：
-
-- `remote.desktop-1.4.1.tpkg.tar.gz`
-
-安装前请确认车辆已获得合法授权，并核对包内的 `tpkg.pub`、`tpkg.manifest.json` 和 `tpkg.manifest.json.sig`。发布页只提供公钥和签名清单，**不会发布签名私钥**。
+- **[特斯拉远程桌面](src/remote_desktop/README.md)**（`remote.desktop`，`L4`，默认套件）：由社区开发者 [@Bruce-Ming](https://github.com/Bruce-Ming) 贡献，源自独立开源项目 **[Bruce-Ming/tesla-remote-desktop](https://github.com/Bruce-Ming/tesla-remote-desktop)**；本仓库维护其 PlaidBox 商店原生集成与安全加固版本。
+- **[Moonlight 2.5.2](src/moonlight/README.md)**（`moonlight.stream`，`L4`，可选社区应用）：可在驻车时串流自己的 Sunshine 主机，面向 INFOZ 横屏，支持中英文、原生视频显示以及浏览器解码（默认打包列表不含此项，可通过 `INCLUDE_MOONLIGHT=1` 加入）。
 
 ---
 
@@ -83,7 +62,7 @@ PlaidBox-Apps/
 │   ├── tailscale.vpn/           #   Tailscale / Headscale 异地组网 (L4)
 │   ├── moonlight.stream/        #   驻车游戏串流（L4，可选）
 │   ├── root.cockpit/            #   Root Cockpit 文件管理器与真终端 (L4)
-│   └── sys.hud/                 #   顶栏算力与网速微胶囊 (L4 无头插件)
+│   ├── sys.hud/                 #   顶栏算力与网速微胶囊 (L4 无头插件)
 │   └── remote.desktop/          #   特斯拉远程桌面 (L4)
 ├── docs/
 │   └── TOOLBOX_CUSTOM_STUDIO_GUIDE_CN.md  # 工具箱「自定义工坊」与 .tbpack.json 功能包完全指南
@@ -91,7 +70,8 @@ PlaidBox-Apps/
 │   ├── moonlight/               # Moonlight 原生核心、伴生服务和测试
 │   ├── cockpit_daemon.c         # root.cockpit 纯 C11 伴生守护源码
 │   ├── toolbox_paird.c          # tesla.toolbox 手机扫码工作台纯 C11 临时配对守护源码
-│   └── carplay-d/               # carplay.native 纯 Rust 静态 musl 引擎源码
+│   ├── carplay-d/               # carplay.native 纯 Rust 静态 musl 引擎源码
+│   └── remote_desktop/          # remote.desktop 纯 C11 静态远程桌面守护源码与文档
 ├── scripts/
 │   ├── build_cockpit_bin.sh     # 编译并审计 cockpit-d (GLIBC<=2.34, Zero-AVX2)
 │   ├── build_toolbox_bin.sh     # 编译并审计 toolbox-paird (GLIBC<=2.34, Zero-AVX2)
@@ -112,7 +92,7 @@ PlaidBox-Apps/
 
 ### 1. 编译各应用所需的伴生二进制
 
-> 除 `remote.desktop` 显式声明并由 libjpeg-turbo 运行时 CPU 分发的 JPEG SIMD 代码外，所有二进制均面向 **Linux `x86_64` 通用指令集**，确保同时兼容 AMD Ryzen (`infoz`) 与 Intel Atom (`ice`) 车机：
+> 所有自研应用代码均面向 **Linux `x86_64` 通用指令集（零 AVX/AVX2/BMI）**编译并通过目标文件指令审计；其中 `remote.desktop` 链接的 `libjpeg-turbo` 显式声明 `cpuid_dispatched_elf: true` 并由运行时 CPUID 动态分发 SIMD 路径，确保同时兼容 AMD Ryzen (`infoz`) 与 Intel Atom (`ice`) 车机：
 
 ```bash
 # 1) 编译 root.cockpit 与 tesla.toolbox 伴生 C11 守护进程（建议 Ubuntu 22.04 / glibc <= 2.34 环境）

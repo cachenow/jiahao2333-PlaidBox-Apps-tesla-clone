@@ -19,6 +19,7 @@ typedef struct {
     pthread_t writer_thread;
     bool writer_started;
     bool writer_stop;
+    bool client_view_only;
     bool active;
 } rd_ws_slot_t;
 
@@ -29,9 +30,12 @@ typedef struct rd_web_server {
     bool started;
     volatile int running;
 
+    pthread_mutex_t rfb_lifecycle_lock;
     pthread_mutex_t ws_lock;
     pthread_cond_t ws_cond;
     rd_ws_slot_t ws_clients[RD_MAX_WS_CLIENTS];
+    int active_http_threads;
+    int active_http_fds[RD_MAX_HTTP_THREADS];
     bool rfb_acquired;
 
     pthread_mutex_t frame_lock;
