@@ -12,6 +12,7 @@ apps/zerotier.one/bin/
 apps/tailscale.vpn/bin/
 apps/carplay.native/bin/
 apps/moonlight.stream/bin/
+apps/remote.desktop/bin/
 src/carplay-d/target/
 
 # OS & Python caches

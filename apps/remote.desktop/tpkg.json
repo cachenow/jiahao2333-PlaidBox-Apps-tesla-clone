@@ -1,0 +1,60 @@
+{
+  "schema": "tesla-tpkg/v2",
+  "app_id": "remote.desktop",
+  "name": "特斯拉远程桌面",
+  "launcher_title_ascii": "Tesla Remote Desk",
+  "summary": "静态 C11 轻量远程桌面守护：支持手机/电脑浏览器扫码远控（:6080）与带 DES 密码校验的原生 VNC 代理（:5900）双开，直写 evdev 多点触控，内置 P 档安全锁与一键踢人。",
+  "category": "tools",
+  "type": "webapp",
+  "surfaces": [
+    "dock",
+    "statusbar",
+    "switch"
+  ],
+  "switch_meta": {
+    "title": "特斯拉远程桌面",
+    "subtitle_on": "网页 :6080 · VNC :5900 运行中",
+    "subtitle_off": "已停止（0 占用，防火墙已关闭）",
+    "default_enabled": false
+  },
+  "version": "1.4.1",
+  "glyph": "RD",
+  "color": "linear-gradient(135deg,#0f172a,#2563eb)",
+  "permission_level": "L4",
+  "permissions": [
+    "net.internet",
+    "vehicle.bridge_9010",
+    "vehicle.dv_read",
+    "fs.persistent_rw",
+    "host.root_exec",
+    "host.companion_service",
+    "drive.allow_in_drive"
+  ],
+  "runtime": {
+    "allow_in_drive": true,
+    "network_mode": "internet",
+    "allowed_domains": [],
+    "cgroup_memory_mb": 128
+  },
+  "changelog": "v1.4.1 修复车机 WebApp 网络命名空间无法直连宿主控制 API 导致服务状态、二维码和在线客户端为空；通过 AppStore Bridge 代理控制请求。",
+  "compatibility": {
+    "platforms": [
+      "infoz",
+      "ice"
+    ],
+    "cpuid_dispatched_elf": true,
+    "fw_min": "2024.14",
+    "fw_max": "",
+    "min_chromium": 115,
+    "vehicles": [
+      "3",
+      "y",
+      "s",
+      "x",
+      "ct"
+    ],
+    "orientations": [
+      "landscape"
+    ]
+  }
+}

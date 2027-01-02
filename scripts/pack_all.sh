@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Pack the six default applications and any explicitly requested additions.
+# Pack the seven default applications and any explicitly requested additions.
 # Usage:
 #   SIGN_KEY=~/plaidbox-keys/myrepo.key bash scripts/pack_all.sh [out_dir]
 #   REPO_BASE_URL=https://repo.example.com/apps SIGN_KEY=... bash scripts/pack_all.sh dist
@@ -16,7 +16,7 @@ if [ -n "${SIGN_KEY:-}" ]; then
     SIGN_ARGS=(--sign-key "$SIGN_KEY")
 fi
 
-apps=(tesla.toolbox sys.hud root.cockpit zerotier.one tailscale.vpn carplay.native)
+apps=(tesla.toolbox sys.hud root.cockpit zerotier.one tailscale.vpn carplay.native remote.desktop)
 if [[ "${INCLUDE_MOONLIGHT:-0}" == 1 ]]; then
     for name in moonlightd moonlight-core; do
         if [[ ! -s "$REPO_ROOT/apps/moonlight.stream/bin/$name" ]]; then
